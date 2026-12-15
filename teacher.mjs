@@ -15,7 +15,7 @@ import crypto from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-const APP_VERSION = "1.7.0";
+const APP_VERSION = "1.7.1";
 const PKG = path.dirname(fileURLToPath(import.meta.url));
 const UI_DIR = path.join(PKG, "teacher");
 const CONF_DIR = path.join(os.homedir(), ".trs-classroom");

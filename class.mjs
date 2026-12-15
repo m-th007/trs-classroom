@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// TRS Classroom v1.7.0 — class.mjs
+// TRS Classroom v1.7.1 — class.mjs
 // Many AI agents, one Git project, no collisions. Rules: PROTOCOL.md. Agents: skills/classroom/SKILL.md
 // Zero dependencies. Node >= 18, Git >= 2.20.
 //
@@ -20,6 +20,7 @@
 //   plan add --role <badge> --do "..." [--stage n] [--after 1,2] [--gold] [--agent name] [--id x]
 //   plan edit <card> [--do "..."] [--role b] [--stage n] [--agent name|none] [--gold yes|no] [--edit-tests yes|no]
 //   plan cancel <card>       change one card at a time, without editing JSON
+//   plan close | plan open   close the board (agents stop when it is done) / open it again
 //   plan | plan apply        the whole board: put it in plan.json in your desk / apply your changed plan.json
 //                            a card whose tests failed twice is PARKED for the lead: changing it starts it again
 //   board <card>             one card with its diff (review a gold card before the teacher does)
@@ -43,7 +44,7 @@ import readline from "node:readline";
 import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-const VERSION = "1.7.0";
+const VERSION = "1.7.1";
 const SCRIPT = fileURLToPath(import.meta.url);
 const TICK_MS = Number(process.env.CLASS_TICK_SEC || 10) * 1000;   // glue stick "tick"
 const STALE_MS = Number(process.env.CLASS_STALE_SEC || 120) * 1000; // silent this long = holder is dead
@@ -239,6 +240,11 @@ function checkBoard(b) {
         if (hit.length) { told.add(k); W("cards", `Stage ${s}: badges "${a.role}" and "${z.role}" can both change ${hit.slice(0, 3).join(", ")} (cards ${a.id} and ${z.id}). Two agents may then edit the same files at the same time: give each badge its own files.`); }
       }
     }
+  }
+  { // a later stage with one card leaves the other agents waiting
+    const live = cards.filter((c) => c && typeof c === "object" && !c.cancelled && isStage(c.stage)), stages = [...new Set(live.map((c) => c.stage))].sort((a, b) => a - b);
+    const workers = Object.keys(b.agents && typeof b.agents === "object" ? b.agents : {}).filter((n) => n !== b.lead).length;
+    for (const st of stages.slice(1)) { const cs = live.filter((c) => c.stage === st); if (cs.length === 1 && workers >= 4) W("cards", `Stage ${st} has one card (${cs[0].id}): ${workers - 1} agents will wait while it runs alone. If it is big, split it into cards with their own badges.`); }
   }
   cards.forEach((c, i) => {
     for (const a of (Array.isArray(c?.after) ? c.after : []).map(String)) {
@@ -603,7 +609,7 @@ async function land(c) {
     const m = git(ROOT, ["rev-parse", MAIN]);
     git(GLUE_DIR, ["checkout", "-q", "--detach", "-f", m]);
     git(GLUE_DIR, ["clean", "-fdq"]);
-    if (!gitOk(GLUE_DIR, [...author("glue"), "merge", "--no-ff", "-q", "-m", `card ${id}: ${short(c.note || def.do)} (by ${c.holder})`, c.sha])) {
+    if (!gitOk(GLUE_DIR, [...author("glue"), "merge", "--no-ff", "-q", "-m", `glue: card ${id} into ${MAIN} (by ${c.holder})`, c.sha])) {
       gitOk(GLUE_DIR, ["merge", "--abort"]);
       return withLock((st) => giveBack(st, id, "glue", "It conflicts with the latest main.\nIn your desk run:  refresh  → fix the files marked with <<<<<<< → then  done  (it commits for you)"));
     }
@@ -729,6 +735,19 @@ function eventsSince(offset = 0) {
   return { list, offset: offset + end };
 }
 const roundDue = (L, st) => roundMs() > 0 && liveCards(st).length > 0 && Date.now() - Date.parse(L.lastRound || L.started || 0) >= roundMs();
+const HELD_MS = 12 * 60000; // a card held this long wakes the lead once (finished but not handed in, or stuck)
+async function checkHeld() {
+  const st = readState(), t = Date.now(), hits = [];
+  for (const [id, c] of Object.entries(st.cards)) {
+    if (c.status !== "doing" || c.heldTold || !c.taken || t - Date.parse(c.taken) < HELD_MS) continue;
+    const d = deskDir(c.holder);
+    let changes = false; try { changes = isDirty(d) || Number(git(d, ["rev-list", "--count", `${MAIN}..HEAD`], { allowFail: true }) || 0) > 0; } catch {}
+    hits.push({ id, c, changes });
+  }
+  if (!hits.length) return;
+  await withLock((s) => { for (const h of hits) if (s.cards[h.id]) s.cards[h.id].heldTold = true; });
+  for (const h of hits) news("held", { card: h.id, agent: h.c.holder, minutes: Math.round((t - Date.parse(h.c.taken)) / 60000), changes: h.changes });
+}
 function leadHasNews(name) {
   const L = readLead() || {};
   if (!L.started) return true; // the first call explains the job
@@ -749,9 +768,10 @@ function lastSeenMin(st, n) { // the newest sign of life: a classroom command, o
   return t ? Math.round((Date.now() - t) / 60000) : null;
 }
 function newsLine(e) {
-  const t = String(e.ts || "").slice(11, 16), files = (e.files || []).join(", ");
+  const t = String(e.ts || "").slice(11, 16) + " UTC", files = (e.files || []).join(", ");
   return t + " " + ({
     stuck: () => e.parked ? `⚠ card ${e.card} failed its tests ${e.returns} times (${e.agent}), so it is PARKED for you. Last failure: ${e.reason}\n      → read it (board ${e.card}), then change the card — clarify its "do", give it another badge or "agent", or cancel it and add smaller cards (plan edit / plan cancel / plan add). A changed card starts again; the earlier work stays on a branch for whoever takes it.` : `⚠ card ${e.card} came back to ${e.agent} ${e.returns} times. Last reason: ${e.reason}\n      → it may be too big or unclear: split it or clarify its "do" (plan), or mail ${e.agent}.`,
+    held: () => `⏳ card ${e.card} has been with ${e.agent} for ${e.minutes} min${e.changes ? ", and its desk has changes that were not handed in" : ""}.\n      → mail ${e.agent}: if it is finished, run  done ; if it is stuck, say what blocks it.`,
     tests: () => `⚠ ${e.agent} tried to change tests that are already on main, with card ${e.card}: ${files}\n      → if the behaviour they test changes on purpose, allow it: "edit_tests": true on card ${e.card} (plan edit ${e.card} --edit-tests); if not, mail ${e.agent} to keep them.`,
     refused: () => `⚠ ${e.agent} tried to hand in card ${e.card} with files outside badge "${e.role}": ${files}\n      → if the card needs them, give badge "${e.role}" those files or split the card (plan); if not, mail ${e.agent}.`,
     idle: () => `${e.agent} has waited ${e.minutes} min for a card: ${e.why}\n      → add or reshape cards it may take (plan), or let it take more badges.`,
@@ -893,6 +913,8 @@ async function commitBoard(who, message) { // like the Teacher's Desk: board.jso
 }
 
 async function applyBoard(who, lead, cur, n, file) { // the one way the board changes from the command line: checked, allowed, kept, committed
+    const low = lowerBadges(n);
+    if (low.length) out(`  (badge names are lowercase: ${low.slice(0, 6).join(", ")}${low.length > 6 ? ", …" : ""} — the file patterns keep their case)`);
     const r = checkBoard(n);
 
     if (r.errors.length) die(`The plan has problems (nothing changed):\n  ${r.errors.map((e) => e.msg).join("\n  ")}`);
@@ -914,6 +936,17 @@ async function applyBoard(who, lead, cur, n, file) { // the one way the board ch
     out(`Applied: ${what || "board settings"}.${why ? `  (${why})` : ""}`);
     for (const w of r.warnings) out(`  note: ${w.msg}`);
     if (s.added.length) out("Agents waiting for cards pick them up within seconds.");
+}
+function lowerBadges(n) { // "camelCase" → "camelcase": badge names are lowercase, file patterns are not touched
+  const changed = [];
+  if (n.roles && typeof n.roles === "object" && !Array.isArray(n.roles)) {
+    const r = {};
+    for (const [k, v] of Object.entries(n.roles)) { const l = k.toLowerCase(); if (l !== k) changed.push(`${k} → ${l}`); r[l] = v; }
+    n.roles = r;
+  }
+  for (const c of Array.isArray(n.cards) ? n.cards : []) if (c && typeof c.role === "string") c.role = c.role.toLowerCase();
+  for (const a of Object.values(n.agents && typeof n.agents === "object" ? n.agents : {})) if (a && Array.isArray(a.badges)) a.badges = a.badges.map((b) => (typeof b === "string" ? b.toLowerCase() : b));
+  return changed;
 }
 function cardChange(sub, cur) { // plan add | edit | cancel: change one card without editing JSON by hand
   const n = JSON.parse(JSON.stringify(cur)); n.cards ||= [];
@@ -965,7 +998,12 @@ const cmds = {
     if (OPT.wait && !leadHasNews(name)) {
       const until = Date.now() + clamp(OPT.wait === true ? WAIT_MIN : OPT.wait, 0, 240) * 60000;
       out(`Nothing new. Waiting here for news (up to ${Math.round((until - Date.now()) / 60000)} min) — no need to do anything.`);
-      while (!leadHasNews(name) && Date.now() < until) { await withLock((st) => { st.seen[name] = now(); }); await sleep(3000); reloadBoard(); }
+      let lastHeld = 0;
+      while (Date.now() < until) {
+        if (Date.now() - lastHeld > 60000) { lastHeld = Date.now(); await checkHeld(); }
+        if (leadHasNews(name)) break;
+        await withLock((st) => { st.seen[name] = now(); }); await sleep(3000); reloadBoard();
+      }
       if (leadHasNews(name)) out("…news arrived:");
     }
     await withLock((st) => { st.seen[name] = now(); });
@@ -1006,6 +1044,7 @@ const cmds = {
       return out('You may not change test, setup, the agents list or the lead, remove a gold star, or change a card in someone\'s hand (except its "do").');
     }
     if (["add", "edit", "cancel"].includes(sub)) return applyBoard(who, lead, cur, cardChange(sub, cur.json), null);
+    if (sub === "close" || sub === "open") { const n = JSON.parse(JSON.stringify(cur.json)); if (sub === "close") n.closed = true; else delete n.closed; return applyBoard(who, lead, cur, n, null); }
     if (sub !== "apply") die("usage:  plan  (the board → plan.json in your desk)  |  plan apply  |  plan add --role <badge> --do \"...\" [--stage n]  |  plan edit <card> [--do ...]  |  plan cancel <card>");
     const file = lead ? path.join(deskDir(who), "plan.json") : path.resolve(typeof OPT.file === "string" ? OPT.file : die("usage:  plan apply --file <board.json>"));
     let text; try { text = fs.readFileSync(file, "utf8"); } catch { die(lead ? `There is no ${file}. Run  plan  first: it puts the board there for you to change.` : `cannot read ${file}`); }

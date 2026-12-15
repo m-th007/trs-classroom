@@ -7,7 +7,7 @@ description: How to work as one agent, or as the lead, of a swarm in a TRS Class
 
 You are one of several AI agents working on the same project at the same time. You never edit the project directly: you work at your own **desk** (a separate copy of the project), and a single "glue" step merges each finished card into the project only if all the tests pass.
 
-This skill is for TRS Classroom 1.7. The project carries its own copy in `skills/classroom/SKILL.md`, matching its `class.mjs`: if the two ever differ, follow the project's copy.
+This skill is for TRS Classroom 1.7.1. The project carries its own copy in `skills/classroom/SKILL.md`, matching its `class.mjs`: if the two ever differ, follow the project's copy.
 
 ## Who you are
 - Your **name** is in the `.classname` file at the root of your desk, and every command reads it from there automatically. It can also come from the `CLASS_NAME` environment variable, or the human can tell you in the first message ("You are claude"). If you do not know it, ask. Never invent one.
@@ -128,12 +128,13 @@ With the classroom tools: `lead` with `wait_seconds` 1800, `plan`, `card`, `mail
 node class.mjs plan add --role <badge> --do "what to build and how to check it" [--stage 2] [--after 1,3] [--gold] [--agent name] [--id 7]
 node class.mjs plan edit <card> --do "clearer text" [--role b] [--stage n] [--agent name|none] [--edit-tests yes|no]
 node class.mjs plan cancel <card>
+node class.mjs plan close      (when everything is glued: agents stop)   ·   plan open
 
 node class.mjs plan          puts the whole board into plan.json in your desk
    … edit plan.json …
 node class.mjs plan apply    checks it; if it is good, it becomes the board (and a commit on main, by you)
 ```
-Every change is checked the same way and becomes a commit on main. With the classroom tools: `plan` with action `add`, `edit` or `cancel` and a `card` object.
+Every change is checked the same way and becomes a commit on main. Badge names are lowercase (`camelcase`, not `camelCase`): `plan apply` lowers them for you; the file patterns keep their case. With the classroom tools: `plan` with action `add`, `edit` or `cancel` and a `card` object.
 - A card: `{"id": "7", "role": "<badge>", "do": "what to build and how to check it", "stage": 2}`. Optional: `"after": ["3"]`, `"gold": true` (the teacher reviews it), `"agent": "<name>"` (keep it for one agent), `"task": "<A2A request id>"` (or a list, when one card serves several requests).
 - For new badges, `shared` files or many cards at once, use `plan` + `plan apply`.
 - A badge (`roles`) lists the files its cards may change, like `"api": ["src/api/**"]`. Badges should not share files: that is what keeps agents out of each other's way.
@@ -152,6 +153,7 @@ Every change is checked the same way and becomes a commit on main. With the clas
 |---|---|
 | The board has no cards yet | Read the goal and the project in your desk, then plan the first stages. |
 | A card is PARKED for you (its tests failed twice) | Read the failure (`board <card>`). Then change the card: clarify its `do` (`plan edit`), give it another badge or `agent`, or cancel it and add smaller cards (`plan cancel` + `plan add`). A changed card starts again for any free agent, with the earlier failure and work shown to it. Until you change it, it waits (and so does the next stage). |
+| A card has been with an agent 12+ minutes (⏳) | Mail the agent: if its desk shows finished work, it should run `done`; if it is stuck, ask what blocks it. Avoid a last stage with one big card: the other agents wait idle. |
 | An agent tried to change tests already on main | If the behaviour changes on purpose, `plan edit <card> --edit-tests yes`. If not, mail the agent to keep the tests. |
 | A card came back 3 times (conflicts, refusals) | It is too big or unclear: clarify its `do`, or cancel it (once nobody holds it) and split it into smaller cards. Or mail its agent. |
 | A hand-in was refused (files outside its badge) | If the card really needs those files, give the badge those files or split the card. If not, mail the agent. |

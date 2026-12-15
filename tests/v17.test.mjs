@@ -314,3 +314,54 @@ test("MCP: the plan tool adds and edits one card", async () => {
   const c = board(dir).cards[0];
   assert.deepEqual([c.id, c.role, c.do, c.stage, c.edit_tests], ["1", "core", "core engine with tests", 1, true]);
 });
+
+// ---------------------------------------------------------------- 1.7.1: fixes from the 20-agent run
+test("1.7.1: camelCase badge names are lowered by plan apply (file patterns keep their case)", () => {
+  const dir = project({ lead: "boss", roles: {}, agents: { boss: {}, a: {} }, cards: [] });
+  A(dir, "boss", "lead"); A(dir, "boss", "plan");
+  const pj = path.join(desk(dir, "boss"), "plan.json"), b = JSON.parse(fs.readFileSync(pj, "utf8"));
+  b.roles = { camelCase: ["src/camelCase.js", "tests/camelCase.test.js"] };
+  b.cards = [{ id: "1", role: "camelCase", do: "camelCase(str)" }];
+  fs.writeFileSync(pj, JSON.stringify(b));
+  const r = A(dir, "boss", "plan", "apply"); assert.equal(r.code, 0, r.out); assert.match(r.out, /camelCase → camelcase/);
+  const nb = board(dir);
+  assert.deepEqual(nb.roles.camelcase, ["src/camelCase.js", "tests/camelCase.test.js"]); assert.equal(nb.cards[0].role, "camelcase");
+  const r2 = A(dir, "boss", "plan", "add", "--role", "camelCase", "--do", "more"); assert.equal(r2.code, 0, r2.out); assert.equal(board(dir).cards[1].role, "camelcase");
+});
+
+test("1.7.1: plan close / plan open", () => {
+  const dir = project({ lead: "boss", roles: ROLES, agents: { boss: {}, a: {} }, cards: [{ id: "1", role: "core", do: "x" }] });
+  A(dir, "boss", "lead");
+  assert.equal(A(dir, "boss", "plan", "close").code, 0); assert.equal(board(dir).closed, true);
+  assert.equal(A(dir, "boss", "plan", "open").code, 0); assert.equal(board(dir).closed, undefined);
+  assert.notEqual(A(dir, "a", "plan", "close").code, 0, "only the lead or the teacher");
+});
+
+test("1.7.1: a later stage with one card warns when many agents would wait; stage 1 alone does not", () => {
+  const dir = project({ roles: ROLES, cards: [] });
+  fs.writeFileSync(path.join(dir, "x.json"), JSON.stringify({ test: "npm test", roles: { a: ["a/**"], b: ["b/**"], c: ["c/**"] }, agents: { w1: {}, w2: {}, w3: {}, w4: {}, w5: {} }, cards: [
+    { id: "1", stage: 1, role: "a", do: "x" }, { id: "2", stage: 2, role: "b", do: "y" }, { id: "3", stage: 2, role: "c", do: "z" }, { id: "4", stage: 3, role: "a", do: "w" } ] }));
+  const w = JSON.parse(T(dir, "validate", "--file", "x.json", "--json").out).warnings.map((x) => x.msg).join("\n");
+  assert.match(w, /Stage 3 has one card \(4\): 4 agents will wait/);
+  assert.doesNotMatch(w, /Stage 1 has one card/);
+});
+
+test("1.7.1: a card held 12+ minutes wakes the lead once, saying the desk has unhanded changes", () => {
+  const dir = project({ lead: "boss", roles: ROLES, agents: { boss: {}, a: {} }, cards: [{ id: "1", role: "core", do: "x" }] });
+  A(dir, "boss", "lead"); A(dir, "a", "take"); write(desk(dir, "a"), "src/core.js", "done but not handed in\n");
+  const sp = path.join(dir, ".git", "classroom", "state.json"), st = state(dir);
+  st.cards["1"].taken = new Date(Date.now() - 13 * 60000).toISOString(); fs.writeFileSync(sp, JSON.stringify(st));
+  const r = A(dir, "boss", "lead", "--wait", "0.05");
+  assert.match(r.out, /card 1 has been with a for 13 min, and its desk has changes that were not handed in/, r.out);
+  assert.match(r.out, /UTC/, "news times say their zone");
+  assert.equal(events(dir).filter((e) => e.kind === "held").length, 1);
+  A(dir, "boss", "lead", "--wait", "0.05");
+  assert.equal(events(dir).filter((e) => e.kind === "held").length, 1, "only once per card");
+});
+
+test("1.7.1: a glued card appears once in the history (the merge says glue)", () => {
+  const dir = project({ roles: ROLES, agents: { a: {} }, cards: [{ id: "1", role: "core", do: "core" }] });
+  A(dir, "a", "take"); write(desk(dir, "a"), "src/core.js", "1\n"); A(dir, "a", "done", "the core");
+  const log = sh(dir, "git", ["log", "--format=%s", "-2"]).trim().split("\n");
+  assert.deepEqual(log, ["glue: card 1 into main (by a)", "card 1: the core"]);
+});

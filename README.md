@@ -39,6 +39,14 @@ Open each agent in its desk and tell it: *"You are claude in this classroom. Rea
 
 With a `lead`, that agent plans the cards itself (`plan add / edit / cancel`) and watches the class. Without one, you write the cards.
 
+## What's new in 1.7.1
+
+From a 20-agent run (a lead and 19 Haiku workers built a 29-function library: 28/28 cards, 0 conflicts):
+- Badge names are lowered automatically (`camelCase` → `camelcase`).
+- A card held 12+ minutes wakes the lead once, and says whether the desk has work that was not handed in.
+- `plan apply` warns about a later stage with a single card, because the other agents would wait idle.
+- `plan close` / `plan open`. News times say UTC, and glue merges read `glue: card N into main`.
+
 ## What's new in 1.7
 
 - **Failure memory.** When the tests fail, the card keeps the *first* real failure plus the summary (≤ 3 KB), and the agent sees it on its next `take`.
