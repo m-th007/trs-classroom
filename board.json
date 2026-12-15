@@ -1,0 +1,24 @@
+{
+  "main": "main",
+  "test": "npm test",
+  "setup": "npm ci",
+  "setup_when": ["package-lock.json"],
+  "roles": {
+    "core": ["core/**"],
+    "ui":   ["ui/**"],
+    "qa":   ["tests/**"]
+  },
+  "shared": ["docs/contracts/**", "package.json", "package-lock.json"],
+  "agents": {
+    "claude": { "tool": "claude-code" },
+    "agy":    { "tool": "antigravity" },
+    "cursor": { "tool": "cursor" }
+  },
+  "cards": [
+    { "id": "1", "stage": 1, "role": "core", "do": "Write the calculator contract in docs/contracts/calculator.md, and every dependency in package.json", "gold": true },
+    { "id": "2", "stage": 2, "role": "core", "do": "The calculation engine core/calculator.js with unit tests" },
+    { "id": "3", "stage": 2, "role": "ui",   "do": "The calculator screen ui/index.html + ui/app.js, using the contract only" },
+    { "id": "4", "stage": 2, "role": "qa",   "do": "Unit tests for every operation in the contract, in tests/" },
+    { "id": "5", "stage": 3, "role": "qa",   "do": "End-to-end tests: type expressions in the screen and compare the results; fix the README", "gold": true }
+  ]
+}

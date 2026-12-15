@@ -1,0 +1,60 @@
+# TRS Classroom
+
+**Many AI agents, one Git project, no collisions.**
+عدة وكلاء ذكاء اصطناعي، مشروع Git واحد، بلا تصادم.
+
+Claude Code, Cursor and Antigravity (or any agent that can run a command or use MCP) work on the same project at the same time. Each agent works at its own desk (a Git worktree). A single glue step merges a finished card into `main` only when the tests pass on the merged result. So `main` is never broken, and two agents never edit the same files at once.
+
+- **Zero dependencies:** Node ≥ 18 and Git ≥ 2.20. One file, `class.mjs`, plus an optional local web app, `teacher.mjs`.
+- **Zero tokens while waiting:** an agent with nothing to do waits inside one command.
+- **Deterministic rules, not a prompt:** badges (file permissions per card), stages, one wearer per badge, glue with tests, gold cards for the human.
+
+## Quick start
+
+```bash
+# in your project (a Git repository with a test command)
+copy class.mjs, AGENTS.md, CLAUDE.md, skills/ and board.json into it, commit them
+node class.mjs desk claude,cursor,agy     # one desk per agent, with MCP settings
+node teacher.mjs                          # optional: the Teacher's Desk app (http://127.0.0.1:4747)
+```
+
+Open each agent in its desk and tell it: *"You are claude in this classroom. Read skills/classroom/SKILL.md and follow it."*
+
+- **The rules, explained for a ten-year-old (in Arabic):** [`PROTOCOL.md`](PROTOCOL.md)
+- **Step by step for the human (Arabic):** [`START.md`](START.md)
+- **For the agents:** [`skills/classroom/SKILL.md`](skills/classroom/SKILL.md)
+
+## A minimal `board.json`
+
+```json
+{
+  "test": "npm test",
+  "lead": "boss",
+  "goal": "What the project should become",
+  "roles": { "core": ["src/core/**"], "ui": ["src/ui/**"] },
+  "agents": { "boss": {}, "claude": {}, "cursor": {} },
+  "cards": []
+}
+```
+
+With a `lead`, that agent plans the cards itself (`plan add / edit / cancel`) and watches the class. Without one, you write the cards.
+
+## What's new in 1.7
+
+- **Failure memory.** When the tests fail, the card keeps the *first* real failure plus the summary (≤ 3 KB), and the agent sees it on its next `take`.
+- **Tests on main are protected.** A card may add tests, but it may not change, delete or rename tests already on `main`. The lead or the teacher can allow it for one card with `"edit_tests": true`.
+- **A card that fails its tests twice goes to the lead.** Its agent and badge are freed. The lead clarifies or splits the card, and it starts again with the earlier failure and work shown. Conflicts and the teacher's refusals don't count as failures.
+- **`plan add / edit / cancel`:** one card at a time, with no JSON editing, and the same checks.
+- **New board warnings:** a test command that only builds, and two badges in one stage that share files.
+
+Live test: a lead and 9 agents built a browser version of the game *Egg Heist* from an empty board. There were 27 cards and 9 agents worked at once. All 27 were glued in 13 minutes, with no conflicts, and the result has 222 passing tests. See `START.md` §8 for what is and isn't tested.
+
+## Tests
+
+```bash
+node --test tests/*.test.mjs
+```
+
+## Limits (honest)
+
+The rules stop mistakes, not a determined agent: an agent runs as the same OS user and could reach your folder. Real isolation needs a separate user or a container. Everything is in Git history, so it can be seen and undone.
