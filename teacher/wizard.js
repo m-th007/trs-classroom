@@ -3,16 +3,16 @@ import { h, icon, replace, POST, toast, fail, plural, list, clone, badgeColor, B
 
 const NAME_RE = /^[a-z0-9][a-z0-9_-]*$/;
 const RESERVED = ["teacher", "glue", "all"];
-const STEPS = ["Folder", "Commands", "Badges", "Agents", "Review"];
+const STEPS = ["Folder", "Commands", "Badges", "Desks", "Review"];
 let V = null, W = null;
 
 export function mount(root, app) {
-  W = app.ui.setup ||= { step: 0, path: app.ui.setupStart || "", inspect: null, board: null, agents: [], result: null, busy: false };
+  W = app.ui.setup ||= { step: 0, path: app.ui.setupStart || "", inspect: null, board: null, agents: [], desks: 3, result: null, busy: false };
   if (app.ui.setupStart) { W.path = app.ui.setupStart; delete app.ui.setupStart; }
   V = { root };
   V.steps = h("ol", { class: "wiz-steps", "aria-label": "Steps" });
   V.body = h("div", { class: "wiz-body sheet" });
-  root.append(h("div", { class: "page-head" }, h("h1", {}, "Set up a project"), h("div", { class: "page-summary" }, h("p", {}, "Turns any folder into a classroom: Git, the protocol files, board.json and one desk per agent."))), V.steps, V.body);
+  root.append(h("div", { class: "page-head" }, h("h1", {}, "Set up a project"), h("div", { class: "page-summary" }, h("p", {}, "Turns any folder into a classroom: Git, the protocol files, board.json and the desks. Then you open each desk in any tool and say: connect."))), V.steps, V.body);
   render(app);
 }
 export function unmount() { V = null; }
@@ -140,51 +140,33 @@ function badgesStep(app) {
     nav(app, { nextDisabled: false, onNext: () => { if (!Object.keys(b.roles).length) { toast("Add at least one badge.", { kind: "error" }); return; } go(app, 3); } }));
 }
 
-// ------------------------------------------------------------------ 4. agents
+// ------------------------------------------------------------------ 4. desks
 function agentsStep(app) {
-  const roles = Object.keys(W.board.roles);
-  const rows = h("div", { class: "wiz-agents" });
+  const named = W.agents.length && W.inspect?.hasBoard && W.board?.agents && Object.keys(W.board.agents).length; // an older classroom with named agents keeps them
+  const count = h("input", { class: "input small", type: "number", min: 1, max: 20, value: W.desks, "aria-label": "How many desks", "data-autofocus": true,
+    oninput: (e) => { const n = Math.round(Number(e.target.value)); if (n >= 1 && n <= 20) { W.desks = n; drawLead(); } } });
   const leadBox = h("fieldset", { class: "lead-box" });
   const drawLead = () => {
-    if (W.lead && !W.agents.some((a) => a.name === W.lead)) W.lead = "";
     replace(leadBox, h("legend", {}, icon("compass", { size: 15 }), " A lead (optional)"),
-      h("div", { class: "lead-row" }, h("label", { for: "wiz-lead" }, "Lead"),
-        h("select", { class: "input small", id: "wiz-lead", onchange: (e) => { W.lead = e.target.value; drawLead(); } },
-          h("option", { value: "", selected: !W.lead }, "No lead: you plan the cards"), W.agents.map((a) => h("option", { value: a.name, selected: W.lead === a.name }, a.name)))),
-      h("p", { class: "hint" }, W.lead ? `${W.lead} will plan the cards from the goal below and keep the class moving; it takes no cards itself. You still approve gold cards, and the test command, the agents and gold stars stay yours.` : "A lead is one of your agents that plans the cards and watches the others, so you don't have to write the board yourself."),
+      h("label", { class: "check" }, h("input", { type: "checkbox", checked: !!W.lead, onchange: (e) => { W.lead = e.target.checked ? "desk-1" : ""; drawLead(); } }), " desk-1 is the lead: it plans the cards and watches the others"),
+      h("p", { class: "hint" }, W.lead ? `The agent you open at desk-1 plans the cards from the goal below and keeps the class moving; it takes no cards itself, so ${W.desks > 1 ? `desk-2${W.desks > 2 ? ` … desk-${W.desks}` : ""} do the cards` : "add at least one more desk for the cards"}. You still approve gold cards.` : "Without a lead, you write the cards yourself in the editor."),
       W.lead ? h("label", { class: "field" }, h("span", { class: "field-label" }, "Goal"),
         h("textarea", { class: "input", rows: 3, placeholder: "What should this project become? For example: a small CLI that converts CSV to JSON, with tests.", oninput: (e) => { W.goal = e.target.value; } }, W.goal || "")) : null);
   };
-  const draw = () => replace(rows, W.agents.length ? W.agents.map((a, i) => h("div", { class: "wiz-agent" },
-    h("span", { class: "chip-dot" }),
-    h("input", { class: "input mono small", value: a.name, spellcheck: false, "aria-label": "Agent name", oninput: (e) => { a.name = e.target.value.trim().toLowerCase(); } , onchange: draw }),
-    h("span", { class: "muted small" }, a.badges ? `takes ${list(a.badges)} cards` : "takes any card"),
-    h("select", { class: "input small", "aria-label": "Tool", onchange: (e) => (a.tool = e.target.value) }, TOOLS.map((t) => h("option", { value: t.id, selected: a.tool === t.id }, t.label))),
-    h("button", { type: "button", class: "icon-btn small", "aria-label": `Remove ${a.name}`, onclick: () => { W.agents.splice(i, 1); draw(); } }, icon("x", { size: 14 }))))
-    : h("p", { class: "empty" }, "No agents yet. You can also add them later on the Desks page."), drawLead());
-  draw();
-  const NAMES = { "claude-code": "claude", antigravity: "agy", cursor: "cursor", other: "agent" };
-  const addFor = (tool) => { const taken = new Set(W.agents.map((a) => a.name)), base = NAMES[tool] || "agent"; let n = base, k = 1; while (taken.has(n)) n = `${base}-${++k}`; W.agents.push({ name: n, tool }); draw(); };
+  drawLead();
   return h("div", { class: "wiz-step" },
-    h("h2", {}, "Who works in this classroom?"),
-    h("p", { class: "hint" }, "Agents are just names, each on its own desk. Every agent takes any ready card and wears that card's badge while it works; one badge is worn by one agent at a time. Three agents is a good start; more help when a stage has more cards with different badges."),
-    rows,
-    h("div", { class: "suggest" }, h("span", { class: "muted" }, "Add an agent that uses: "), TOOLS.map((t) => h("button", { type: "button", class: "chip pick", onclick: () => addFor(t.id) }, h("span", { class: "chip-dot" }), t.label))),
+    h("h2", {}, "How many desks?"),
+    h("p", { class: "hint" }, "A desk is a folder next to your project where one agent works. Desks have no owner: you open any desk in any tool (Claude Code, Cursor, Antigravity…) and say connect. Three is a good start; more help when a stage has many cards with different badges."),
+    named ? h("div", { class: "note ink" }, icon("dot", { size: 16 }), h("p", {}, `This classroom already lists its agents by name (${list(W.agents.map((a) => a.name))}); their desks stay. Numbered desks are added next to them.`)) : null,
+    h("label", { class: "field" }, h("span", { class: "field-label" }, "Desks"), count),
     leadBox,
-    nav(app, { onNext: () => {
-      const bad = W.agents.find((a) => !NAME_RE.test(a.name) || RESERVED.includes(a.name));
-      const dup = W.agents.find((a, i) => W.agents.findIndex((x) => x.name === a.name) !== i);
-      if (bad) { toast(`"${bad.name}": use only lowercase letters, digits, - and _.`, { kind: "error" }); return; }
-      if (dup) { toast(`${dup.name} is listed twice.`, { kind: "error" }); return; }
-      go(app, 4);
-    } }));
+    nav(app, { onNext: () => { if (W.lead && W.desks < 2) { toast("With a lead, make at least 2 desks: the lead takes no cards.", { kind: "error" }); return; } go(app, 4); } }));
 }
 
 // ------------------------------------------------------------------ 5. review
 function finalBoard() {
-  const b = clone(W.board);
-  if (W.agents.length) b.agents = Object.fromEntries(W.agents.map((a) => [a.name, { tool: a.tool, ...(a.badges ? { badges: a.badges } : {}) }])); else delete b.agents;
-  if (W.lead && W.agents.some((a) => a.name === W.lead)) { b.lead = W.lead; for (const c of b.cards || []) if (c.agent === W.lead) delete c.agent; } else delete b.lead;
+  const b = clone(W.board); // numbered desks need no list of agents: any tool may sit at any desk
+  if (W.lead) { b.lead = W.lead; if (b.agents && Object.keys(b.agents).length) b.agents[W.lead] ||= {}; for (const c of b.cards || []) if (c.agent === W.lead) delete c.agent; } else delete b.lead;
   if (W.lead && W.goal?.trim()) b.goal = W.goal.trim();
   b.cards ||= [];
   return b;
@@ -203,7 +185,7 @@ function reviewStep(app) {
     "Copy class.mjs, the agents' rules (AGENTS.md, CLAUDE.md, skills/, .agents/, .cursor/) and PROTOCOL.md",
     "Write board.json",
     !I.hasCommits ? "Make the first commit with every file in the folder" : "Commit only the classroom files; your other changes stay as they are",
-    W.agents.length ? `Set up ${plural(W.agents.length, "desk")} next to the project: ${list(W.agents.map((a) => `${a.name} (${toolLabel(a.tool)})`))}` : null,
+    `Make ${plural(W.desks, "desk")} next to the project: desk-1${W.desks > 1 ? ` … desk-${W.desks}` : ""}${W.lead ? " (desk-1 leads)" : ""}`,
   ].filter(Boolean);
   return h("div", { class: "wiz-step" },
     h("h2", {}, "Ready to set it up"),
@@ -215,7 +197,7 @@ function reviewStep(app) {
       h("button", { type: "button", class: "btn ghost", onclick: () => go(app, 3) }, "Back"),
       h("button", { type: "button", class: "btn primary", "data-create": true, disabled: true, onclick: async (e) => {
         e.currentTarget.disabled = true; e.currentTarget.textContent = "Setting up…";
-        try { W.result = await POST("/api/wizard/apply", { path: I.root || I.path, board: b, createDesks: true }); if (W.result.job) app.track(W.result.job); }
+        try { W.result = await POST("/api/wizard/apply", { path: I.root || I.path, board: b, createDesks: true, desks: W.desks }); if (W.result.job) app.track(W.result.job); }
         catch (err) { fail(err); e.currentTarget.disabled = false; e.currentTarget.textContent = "Set up the classroom"; return; }
         render(app);
       } }, "Set up the classroom")));
@@ -223,11 +205,14 @@ function reviewStep(app) {
 
 function resultStep(app) {
   const r = W.result;
-  const lead = W.lead && W.agents.some((a) => a.name === W.lead) ? W.lead : "";
+  const lead = W.lead || "";
   return h("div", { class: "wiz-step" },
     h("h2", {}, "The classroom is ready"),
     h("ul", { class: "facts" }, r.steps.map((s) => h("li", { class: s.ok ? "ok" : "no" }, icon(s.ok ? "check" : "alert", { size: 14 }), h("span", {}, s.text)))),
-    r.job ? h("p", { class: "hint" }, "The desks are being set up in the background; the Desks page shows when each one is ready.") : null,
+    r.job ? h("p", { class: "hint" }, "The desks are being made in the background; the Desks page shows them.") : null,
+    h("div", { class: "note glue" }, icon("plug", { size: 16 }), h("div", {},
+      h("p", {}, h("strong", {}, "Next: "), "open each desk folder in any tool and type ", h("code", {}, "connect"), " (or ", h("strong", { lang: "ar", dir: "rtl" }, "اتصل"), "). The agent sets itself up and shows as connected on the Desks page."),
+      h("p", {}, "When they are connected, press ", h("strong", {}, "Start"), " on the Desks page: everybody begins together."))),
     lead ? h("div", { class: "note ink" }, icon("compass", { size: 16 }), h("p", {}, W.goal?.trim()
       ? `${lead} leads: connect it first on the Desks page. It plans the cards from your goal, then the other agents take them.`
       : `${lead} leads, but the board has no goal yet: write one in the editor (Settings), then connect ${lead} on the Desks page.`)) : null,

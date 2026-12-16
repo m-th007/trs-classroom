@@ -1,9 +1,10 @@
 #!/usr/bin/env node
-// TRS Classroom v1.7.2 — class.mjs
+// TRS Classroom v1.8.0 — class.mjs
 // Many AI agents, one Git project, no collisions. Rules: PROTOCOL.md. Agents: skills/classroom/SKILL.md
 // Zero dependencies. Node >= 18, Git >= 2.20.
 //
 // AGENTS (name: the .classname file in your desk, or CLASS_NAME, or --as <name>)
+//   connect [--tool t]       the human says "connect" (اتصل): join the class from your desk. t = claude-code | cursor | antigravity | other
 //   Any agent takes any ready card. The card's badge says which files you may change while you hold it.
 //   One badge is worn by one agent at a time. Cards run in stages: stage 2 starts when stage 1 is glued.
 //   take [--wait <min>]      take the next ready card and get your desk ready (--wait: wait here for one)
@@ -28,7 +29,10 @@
 //   board [card]             everything on one screen / one card with its diff
 //   ok <card> | no <card> "why"     gold cards
 //   give <card> <name>       move a sleeping agent's card (and its work) to someone else
-//   desk <name>[,<name>]     create desks in advance (with their MCP settings)
+//   desk <n>                 make n numbered desks: desk-1 … desk-n (folders <project>-desk-1 …); any tool may sit at any desk
+//                            the class then waits for  start  (agents connect first, then all begin together); --now: no waiting
+//   start                    start the class: the connected agents get their cards
+//   desk <name>[,<name>]     create named desks in advance (with their MCP settings)
 //   glue                     glue whatever waits in the tray, if the glue stick is free
 //   finish [--force]         the project is done: remove the desks and the glue folder (main, the board and the history stay)
 //   validate [--file f] [--json]    check a board.json without changing anything
@@ -44,7 +48,7 @@ import readline from "node:readline";
 import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-const VERSION = "1.7.2";
+const VERSION = "1.8.0";
 const SCRIPT = fileURLToPath(import.meta.url);
 const TICK_MS = Number(process.env.CLASS_TICK_SEC || 10) * 1000;   // glue stick "tick"
 const STALE_MS = Number(process.env.CLASS_STALE_SEC || 120) * 1000; // silent this long = holder is dead
@@ -56,12 +60,14 @@ const SLEEPY_MIN = 60;
 const WAIT_MIN = 9; // take/lead --wait without minutes: shorter than the 10-minute limit some agents (Claude Code) put on a command
 let GLUE_FOR = null; // the agent whose own done is gluing right now: it sees the result, so it needs no mail about it
 const PROTECTED = ["board.json", "class.mjs", "teacher.mjs", "teacher/**", "AGENTS.md", "CLAUDE.md", "PROTOCOL.md", "START.md", "skills/classroom/**", ".gitignore", ".classname", ".mcp.json", ".claude/**", ".agents/**", ".cursor/**"];
-const DESK_LOCAL = [".classname", ".mcp.json", ".cursor/mcp.json", ".agents/mcp_config.json", "plan.json", ".tmp/"]; // written per desk (and scratch), never committed
+const DESK_LOCAL = [".classname", ".mcp.json", ".cursor/mcp.json", ".agents/mcp_config.json", ".claude/settings.local.json", "plan.json", ".tmp/"]; // written per desk (and scratch), never committed
 const WORN = ["doing", "returned", "tray", "gold-wait", "folder-wait"]; // a card in one of these holds its badge until it is glued
 const MCP_TIMEOUT_SEC = 1900; // Antigravity: per-server tool timeout, longer than the longest take wait (1800 s)
 const RESERVED = ["teacher", "glue", "all"];
 const TOOLS_KNOWN = ["claude-code", "cursor", "antigravity", "other"];
 const NAME_RE = /^[a-z0-9][a-z0-9_-]*$/;
+const NUMBERED = /^desk-\d+$/; // a numbered desk: desk-3 sits in <project>-desk-3, and any tool may sit there
+const LIVE_MS = 150000; // a connection silent this long is not shown as connected
 const WIN = process.platform === "win32";
 const TEST_FILES = ["**/*.test.*", "**/*.spec.*", "**/*_test.*", "**/test_*.py", "test/**", "tests/**", "**/test/**", "**/tests/**", "**/__tests__/**", "**/src/test/**", "**/src/androidTest/**"]; // board.json "tests" replaces this list
 const FAILS_TO_LEAD = 2; // with a lead: a card whose tests failed this many times is parked for the lead instead of going back again
@@ -335,7 +341,7 @@ function locate() {
     events: path.join(DIR, "events.jsonl"), boardLock: path.join(DIR, "board.lock"), lead: path.join(DIR, "lead.json"), plans: path.join(DIR, "plans"), a2a: path.join(DIR, "a2a.json"), a2aDir: path.join(DIR, "a2a"), a2aLog: path.join(DIR, "a2a.log") };
   GLUE_DIR = path.join(path.dirname(ROOT), `${path.basename(ROOT)}-glue`);
 }
-const deskDir = (name) => path.join(path.dirname(ROOT), `${path.basename(ROOT)}-desk-${name}`);
+const deskDir = (name) => path.join(path.dirname(ROOT), `${path.basename(ROOT)}-${NUMBERED.test(name) ? name : `desk-${name}`}`);
 
 // ------------------------------------------------------------------ board.json (always read from the teacher's folder)
 function loadBoard() {
@@ -369,7 +375,8 @@ const mine4 = (x, name) => mayWear(name, x.role) && (!x.agent || x.agent === nam
 const cardKey = (x) => JSON.stringify([x.do || "", x.role, x.agent || null, !!x.edit_tests]);
 const unparked = (s, x) => s?.status === "lead-wait" && (x.cancelled || cardKey(x) !== s.snap); // the lead (or the teacher) changed the parked card: it starts again
 const fresh = (st, x) => !st.cards[x.id] || unparked(st.cards[x.id], x);
-const pickable = (st, name) => B.cards.filter((x) => fresh(st, x) && !x.cancelled && mine4(x, name) && landedAll(st, x.after) && !wornBy(st, x.role));
+const gated = (st) => !!st.gate && !st.started; // numbered desks: nobody gets a card before the teacher presses Start
+const pickable = (st, name) => gated(st) ? [] : B.cards.filter((x) => fresh(st, x) && !x.cancelled && mine4(x, name) && landedAll(st, x.after) && !wornBy(st, x.role));
 const holding = (st, name, statuses) => Object.entries(st.cards).find(([, c]) => c.holder === name && statuses.includes(c.status));
 const readyFor = (st, name) => !!holding(st, name, ["doing", "returned"]) || pickable(st, name).length > 0;
 const classOpen = () => !!B.lead && B.closed !== true; // with a lead, more cards may come: the class stays open until the lead (or the teacher) closes the board
@@ -387,7 +394,7 @@ function deskName() { try { return fs.readFileSync(path.join(top, ".classname"),
 const agentName = () => OPT.as || process.env.CLASS_NAME || deskName(); // a desk made by "desk" knows its owner
 function checkName(name) {
   if (!NAME_RE.test(name) || RESERVED.includes(name)) die(`"${name}" is not a valid name (lowercase letters, digits, - and _)`);
-  if (B.agents && Object.keys(B.agents).length && !B.agents[name]) die(`"${name}" is not on the board's list of agents. Ask the teacher to add it (Desks page in the Teacher's Desk).`);
+  if (B.agents && Object.keys(B.agents).length && !B.agents[name] && !NUMBERED.test(name)) die(`"${name}" is not on the board's list of agents. Ask the teacher to add it (Desks page in the Teacher's Desk).`);
   return name;
 }
 function me() {
@@ -500,7 +507,76 @@ function writeMcpConfigs(dir) { // Claude Code: .mcp.json, Cursor: .cursor/mcp.j
     fs.writeFileSync(path.join(dir, rel), JSON.stringify(json, null, 2) + "\n");
     done.push(rel);
   }
+  // Claude Code asks before it starts a server from .mcp.json; this desk's own (never committed) settings say yes in advance
+  const local = ".claude/settings.local.json";
+  if (!tracked(dir, local)) {
+    const f = path.join(dir, local);
+    let cur = {}; try { cur = JSON.parse(fs.readFileSync(f, "utf8")); } catch {}
+    if (!cur || typeof cur !== "object" || Array.isArray(cur)) cur = {};
+    const on = Array.isArray(cur.enabledMcpjsonServers) ? cur.enabledMcpjsonServers : [];
+    if (!on.includes("classroom")) {
+      fs.mkdirSync(path.dirname(f), { recursive: true });
+      fs.writeFileSync(f, JSON.stringify({ ...cur, enabledMcpjsonServers: [...on, "classroom"] }, null, 2) + "\n");
+      done.push(local);
+    }
+  }
   return done;
+}
+
+// ------------------------------------------------------------------ who is connected (the Teacher's Desk reads .git/classroom/agents/<name>.json)
+const TOOL_WORDS = { "claude-code": ["claude-code", "claude", "claudecode", "claude_code"], cursor: ["cursor"], antigravity: ["antigravity", "agy", "gemini", "google-antigravity"], other: ["other"] };
+function toolOf(said) { // what the agent says it is, or what its terminal tells
+  const w = String(said || "").trim().toLowerCase();
+  for (const [t, words] of Object.entries(TOOL_WORDS)) if (words.includes(w)) return t;
+  if (w) return "other";
+  const env = process.env;
+  if (env.CLAUDECODE === "1" || env.CLAUDE_CODE_ENTRYPOINT) return "claude-code";
+  if (env.CURSOR_TRACE_ID || env.CURSOR_AGENT || /cursor/i.test(env.TERM_PROGRAM || "")) return "cursor";
+  if (Object.keys(env).some((k) => /ANTIGRAVITY/i.test(k)) || /antigravity/i.test(env.TERM_PROGRAM || "")) return "antigravity";
+  return null;
+}
+const TOOL_LABEL = { "claude-code": "Claude Code", cursor: "Cursor", antigravity: "Antigravity", other: "another tool" };
+const regPath = (name) => path.join(F.agents, `${name}.json`);
+function readReg(name) { try { return JSON.parse(fs.readFileSync(regPath(name), "utf8")); } catch { return null; } }
+function mcpLive(reg) { // an MCP server for this desk is running and answered lately
+  if (!reg || reg.via === "cli" || !reg.lastSeen) return false;
+  const gone = reg.disconnectedAt && Date.parse(reg.disconnectedAt) >= Date.parse(reg.lastSeen) - 1000;
+  return !gone && Date.now() - Date.parse(reg.lastSeen) < LIVE_MS;
+}
+function connectedNow(name, st) {
+  const reg = readReg(name);
+  if (mcpLive(reg)) return true;
+  const t = Math.max(st.seen[name] ? Date.parse(st.seen[name]) : 0, reg?.via === "cli" && reg.lastSeen ? Date.parse(reg.lastSeen) : 0);
+  return Date.now() - t < LIVE_MS;
+}
+async function numberedDesks(n) { // desk-1 … desk-n, next to the project; the class waits for  start  so everybody begins together
+  if (!(n >= 1 && n <= 50)) die("Make 1 to 50 desks, for example:  desk 3");
+  for (let i = 1; i <= n; i++) {
+    const name = `desk-${i}`, d = deskDir(name), isNew = !fs.existsSync(path.join(d, ".git"));
+    ensureDesk(d, name);
+    const num = await withLock((st) => (st.desks[name] ||= Object.values(st.desks).includes(i) ? Math.max(0, ...Object.values(st.desks)) + 1 : i));
+    if (isNew) { await prepare(d); log("teacher", "DESK", { name }); }
+    out(`${isNew ? "made" : "ready"}  ${name}  ${d}${isLead(name) ? "   (the lead)" : `   PORT=${4000 + num}`}`);
+  }
+  const waits = await withLock((st) => {
+    if (OPT.now) { if (st.gate && !st.started) st.started = now(); }
+    else if (!st.started && !Object.keys(st.cards).length) st.gate = true; // a class that already began never waits again
+    return gated(st);
+  });
+  out(`\nOpen each desk folder in any tool (Claude Code, Cursor, Antigravity…) and say:  connect  (اتصل).`);
+  out(waits ? "The class waits until you start it: when the desks show as connected, press Start in the Teacher's Desk (or run  node class.mjs start)." : "The class is running: each agent gets a card as soon as it connects.");
+}
+function cliBeat(name, extra = {}) { // an agent that works with the commands (no MCP) is shown as connected too
+  if (CMD === "mcp" || !F || process.env.CLASS_NO_BEAT) return;
+  try {
+    const reg = readReg(name);
+    if (mcpLive(reg)) return; // its MCP server keeps the record
+    const fresh = reg?.via === "cli" && reg.lastSeen && Date.now() - Date.parse(reg.lastSeen) < 30 * 60000;
+    fs.mkdirSync(F.agents, { recursive: true });
+    const { pid, client, protocol, lastTool, lastToolAt, waitingSince, ...keep } = reg || {};
+    writeAtomic(regPath(name), JSON.stringify({ ...keep, name, desk: deskDir(name), via: "cli", tool: extra.tool || reg?.tool || toolOf() || null, version: VERSION,
+      connectedAt: fresh && reg.connectedAt ? reg.connectedAt : now(), disconnectedAt: null, waiting: false, ...extra, lastSeen: now() }, null, 2));
+  } catch {}
 }
 function stageAll(dir) { // git add -A, minus the per-desk files (in case they ever got staged), so a desk never gets stuck on them
   git(dir, ["add", "-A"]);
@@ -1045,7 +1121,7 @@ function cardChange(sub, cur) { // plan add | edit | cancel: change one card wit
 
 // ------------------------------------------------------------------ commands
 const cmds = {
-  async whoami() { const { name, badges } = me(); if (isLead(name)) leadDeskFresh(name); out(whoamiText(name, badges)); },
+  async whoami() { const { name, badges } = me(); cliBeat(name); if (isLead(name)) leadDeskFresh(name); out(whoamiText(name, badges)); },
   async status() { const { name, badges } = me(); if (isLead(name)) leadDeskFresh(name); out(statusText(name, badges)); },
 
   async lead() { // the lead's loop: news since it last looked, mail, and a round now and then
@@ -1120,18 +1196,21 @@ const cmds = {
 
   async take() {
     const { name } = me();
+    cliBeat(name);
     if (isLead(name)) die(`You are the lead: you plan the board and watch the class; you take no cards.\nRun  lead --wait 9  to wait for news (it costs nothing while it waits).`);
     const desk = deskDir(name);
     if (OPT.wait) { // wait inside this one command, so a waiting agent spends no tokens
       const start = Date.now(), until = start + clamp(OPT.wait === true ? WAIT_MIN : OPT.wait, 0, 240) * 60000;
       let said = false, told = false;
       while (!readyFor(readState(), name) && anythingLeft(readState(), name) && Date.now() < until) {
-        if (!said) { out(`Nothing ready for you yet. Waiting here (up to ${Math.round((until - Date.now()) / 60000)} min) — no need to do anything.`); said = true; }
-        if (!told && Date.now() - start >= IDLE_MS) { told = true; news("idle", { agent: name, minutes: Math.round((Date.now() - start) / 60000), why: idleWhy(readState(), name) }); }
+        if (!said) { out(`${gated(readState()) ? "The class has not started yet: the teacher presses Start." : "Nothing ready for you yet."} Waiting here (up to ${Math.round((until - Date.now()) / 60000)} min) — no need to do anything.`); said = true; }
+        if (!told && Date.now() - start >= IDLE_MS && !gated(readState())) { told = true; news("idle", { agent: name, minutes: Math.round((Date.now() - start) / 60000), why: idleWhy(readState(), name) }); }
         await withLock((st) => { st.seen[name] = now(); });
+        cliBeat(name, { waiting: true });
         await sleep(5000);
         reloadBoard();
       }
+      cliBeat(name);
     }
     if (OPT.wait && readyFor(readState(), name)) out("…a card is ready now:");
     const st0 = readState();
@@ -1154,6 +1233,7 @@ const cmds = {
     });
     if (!pick) {
       const st = readState();
+      if (gated(st) && anythingLeft(st, name)) return out("The class has not started yet: the teacher presses Start in the Teacher's Desk. Run  take --wait 9  — it waits here for free and gives you your first card the moment the class starts.");
       if (!anythingLeft(st, name)) return out(`No cards are left for you on this board: ${B.lead && B.closed ? `the lead (${B.lead}) closed it, so no more cards will come` : "the rest are glued or with other agents"}. Your work here is finished: stop.`);
       out("Nothing ready for you right now.");
       const groups = new Map(); // cards that sleep on the same cards are shown on one line
@@ -1189,6 +1269,7 @@ const cmds = {
 
   async done() {
     const { name } = me();
+    cliBeat(name);
     const desk = deskDir(name);
     let e = holding(readState(), name, ["doing"]);
     const back = !e && holding(readState(), name, ["returned"]);
@@ -1336,7 +1417,8 @@ const cmds = {
 
   async desk() {
     teacherOnly("desk");
-    const names = (POS[0] || die("usage:  desk <name>[,<name>...]")).split(",").map((s) => s.trim()).filter(Boolean);
+    if (/^\d+$/.test(String(POS[0] ?? ""))) return numberedDesks(Number(POS[0]));
+    const names = (POS[0] || die("usage:  desk <n>  (numbered desks)  |  desk <name>[,<name>...]")).split(",").map((s) => s.trim()).filter(Boolean);
     for (const n of names) {
       OPT.as = n; me();
       const d = deskDir(n);
@@ -1346,6 +1428,39 @@ const cmds = {
       log("teacher", "DESK", { name: n });
       out(`desk ${num} for ${n}: ${d}   (open the agent there; its MCP settings are in .mcp.json, .cursor/mcp.json and .agents/mcp_config.json)`);
     }
+  },
+
+  async start() { // numbered desks wait for this: everybody connects first, then all begin together
+    teacherOnly("start");
+    const was = await withLock((st) => { const w = st.started || null; if (!w) st.started = now(); return w; });
+    if (was) return out(`The class already started (${was}).`);
+    log("teacher", "START");
+    const st = readState(), on = Object.keys(st.desks).filter((n) => !isLead(n) && connectedNow(n, st));
+    out(`The class has started. ${on.length ? `Connected now: ${on.join(", ")} — they get their cards within seconds.` : "No agent is connected yet: each one gets a card as soon as it connects."}`);
+  },
+
+  async connect() { // the human said "connect" (اتصل) in this desk: join the class, set up the classroom tools for this agent's tool
+    const { name } = me();
+    const desk = deskDir(name);
+    if (!fs.existsSync(path.join(desk, ".git"))) die(`There is no desk for ${name} yet. The teacher makes the desks (Teacher's Desk, or  node class.mjs desk 3), then you open one of them and say connect.`);
+    if (path.resolve(top).toLowerCase() !== path.resolve(desk).toLowerCase()) die(`Run connect inside your desk folder: ${desk}`);
+    const said = OPT.tool === true ? "" : OPT.tool, tool = toolOf(said) || "other";
+    ensureDesk(desk, name); // the classroom tools (MCP) for every tool, refreshed: they point at this project and this desk
+    const reg = readReg(name), live = mcpLive(reg);
+    cliBeat(name, { tool, connectedAt: now() });
+    const num = await withLock((st) => { st.seen[name] = now(); return (st.desks[name] ||= Math.max(0, ...Object.values(st.desks)) + 1); });
+    log(name, "CONNECT", { tool, via: live ? "mcp" : "cli" });
+    const st = readState();
+    out(`✓ Connected: you are ${name} (${TOOL_LABEL[tool]}), at desk ${num}: ${desk}${isLead(name) ? "" : `   PORT=${4000 + num}`}`);
+    if (live) out("Your classroom tools (MCP) are connected in this session: use them (take with wait_seconds 1800, done, mail…). The commands below do the same.");
+    else if (tool === "claude-code") out("Classroom tools (MCP) are ready for your next session in this folder, with no approval needed. In this session use the commands below: they do the same.");
+    else if (tool === "antigravity") out("Classroom tools (MCP) are set up in .agents/mcp_config.json for your next session here. In this session use the commands below: they do the same.");
+    else if (tool === "cursor") out("Use the commands below: they are all you need. (Cursor turns on a project's MCP tools only by hand, and you don't need them.)");
+    else out("Use the commands below. (MCP settings for this desk: .mcp.json, .cursor/mcp.json and .agents/mcp_config.json.)");
+    if (isLead(name)) return out("You are the LEAD: you plan the cards and watch the class; you take none. Read \"If you are the lead\" in skills/classroom/SKILL.md, then run  node class.mjs lead");
+    out(gated(st) ? "The class has not started yet. Run now:  node class.mjs take --wait 9   — it waits for free until the teacher presses Start, then gives you your first card."
+      : "Run now:  node class.mjs take --wait 9   — it gives you your next card (and waits for free when none is ready).");
+    out('Then loop: take → work only in this desk, on the files your card allows → run the tests → done "what you did" → take, until take says no cards are left for you. Tell the human when you stop.');
   },
 
   async finish() { // the end of term: the desks and the glue folder go away; the project, its board and its history stay
@@ -1369,7 +1484,7 @@ const cmds = {
     for (const b of merged) git(ROOT, ["branch", "-d", b], { allowFail: true });
     const kept = lines(git(ROOT, ["branch", "--format=%(refname:short)", "--list", "card-*"], { allowFail: true }) || "");
     try { for (const f of fs.readdirSync(F.agents)) if (f.endsWith(".json")) fs.unlinkSync(path.join(F.agents, f)); } catch {}
-    if (!failed.length) await withLock((s_) => { s_.desks = {}; s_.seen = {}; }); // the next desks start from 1 again
+    if (!failed.length) await withLock((s_) => { s_.desks = {}; s_.seen = {}; delete s_.gate; delete s_.started; }); // the next desks start from 1 again
     fs.rmSync(F.lead, { force: true }); // a lead of a later term starts with a fresh briefing
     const a2 = a2aConf();
     if (a2.server?.pid && alive(a2.server.pid)) { try { process.kill(a2.server.pid); } catch {} delete a2.server; a2aSave(a2); out("The A2A server stopped (start it again with  a2a  if outside agents still need the class)."); }
@@ -1924,7 +2039,8 @@ async function mcpServer() {
     try {
       fs.mkdirSync(F.agents, { recursive: true });
       let cur = {}; try { cur = JSON.parse(fs.readFileSync(regFile(), "utf8")); } catch {}
-      writeAtomic(regFile(), JSON.stringify({ ...cur, name: ident?.name || null, badges: ident?.badges || null, desk: BASE, client, pid: process.pid, node: process.version, version: VERSION, lastSeen: now(), ...extra }, null, 2));
+      const tool = /claude/i.test(client?.name || "") ? "claude-code" : /cursor/i.test(client?.name || "") ? "cursor" : /antigravity|gemini/i.test(client?.name || "") ? "antigravity" : cur.tool || null;
+      writeAtomic(regFile(), JSON.stringify({ ...cur, name: ident?.name || null, badges: ident?.badges || null, desk: BASE, via: "mcp", tool, client, pid: process.pid, node: process.version, version: VERSION, lastSeen: now(), ...extra }, null, 2));
     } catch {}
   }
   function identify() {
@@ -2041,7 +2157,7 @@ async function mcpServer() {
         const start = Date.now(); let told = false;
         await waitWhile(ctl, () => {
           const s = readState(), w = !readyFor(s, ident.name) && anythingLeft(s, ident.name);
-          if (w && !told && Date.now() - start >= IDLE_MS) { told = true; news("idle", { agent: ident.name, minutes: Math.round((Date.now() - start) / 60000), why: idleWhy(s, ident.name) }); }
+          if (w && !told && Date.now() - start >= IDLE_MS && !gated(s)) { told = true; news("idle", { agent: ident.name, minutes: Math.round((Date.now() - start) / 60000), why: idleWhy(s, ident.name) }); }
           return w;
         }, until, "waiting for a card");
         beat({ waiting: false });

@@ -15,7 +15,8 @@ import crypto from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-const APP_VERSION = "1.7.2";
+const APP_VERSION = "1.8.0";
+const TOOL_NAME = { "claude-code": "Claude Code", cursor: "Cursor", antigravity: "Antigravity", other: "another tool" };
 const PKG = path.dirname(fileURLToPath(import.meta.url));
 const UI_DIR = path.join(PKG, "teacher");
 const CONF_DIR = path.join(os.homedir(), ".trs-classroom");
@@ -75,7 +76,8 @@ function cmpVersion(a, b) {
   for (let i = 0; i < 3; i++) { const d = (pa[i] || 0) - (pb[i] || 0); if (d) return d; }
   return 0;
 }
-const deskDir = (root, name) => path.join(path.dirname(root), `${path.basename(root)}-desk-${name}`);
+const NUMBERED = /^desk-\d+$/; // numbered desks (v1.8): desk-3 sits in <project>-desk-3
+const deskDir = (root, name) => path.join(path.dirname(root), `${path.basename(root)}-${NUMBERED.test(name) ? name : `desk-${name}`}`);
 const cache = new Map();
 async function cached(key, ttl, fn) {
   const c = cache.get(key);
@@ -126,7 +128,7 @@ async function openProject(input) {
 // ------------------------------------------------------------------ reading the classroom
 function readState(dir) {
   const s = readJSON(path.join(dir, "state.json"), {}) || {};
-  return { cards: s.cards || {}, desks: s.desks || {}, seen: s.seen || {}, tray: s.tray || [] };
+  return { cards: s.cards || {}, desks: s.desks || {}, seen: s.seen || {}, tray: s.tray || [], gate: !!s.gate, started: s.started || null };
 }
 function readLog(dir) {
   const t = readText(path.join(dir, "log.jsonl"));
@@ -305,13 +307,21 @@ async function buildSnapshot() {
   } catch {}
   const declared = board && board.agents && typeof board.agents === "object" && !Array.isArray(board.agents) ? board.agents : null;
   const names = uniq([...Object.keys(declared || {}), ...Object.keys(state.desks), ...Object.keys(regs)]);
-  const connection = (reg) => {
+  const connection = (reg, name) => {
     if (!reg) return { state: "never" };
-    const age = Date.now() - Date.parse(reg.lastSeen || 0);
     let st = "offline";
+    if (reg.via === "cli") { // an agent that works with the commands: alive while it calls them (take --wait calls every few seconds)
+      const last = Math.max(Date.parse(reg.lastSeen || 0) || 0, Date.parse(state.seen[name] || 0) || 0);
+      const working = Object.values(state.cards).some((c) => c.holder === name && c.status === "doing");
+      if (Date.now() - last < 150000) st = reg.waiting ? "waiting" : "online";
+      else if (working && Date.now() - last < 60 * 60000) st = "online"; // busy on its card: it calls again when it hands in
+      return { state: st, via: "cli", tool: reg.tool || null, client: { name: `${TOOL_NAME[reg.tool] || "a tool"}, with the commands`, version: "" }, lastSeen: new Date(last).toISOString(),
+        connectedAt: reg.connectedAt || null, waiting: !!reg.waiting, lastTool: null, lastToolAt: null, version: reg.version || null, desk: reg.desk || null };
+    }
+    const age = Date.now() - Date.parse(reg.lastSeen || 0);
     const gone = reg.disconnectedAt && Date.parse(reg.disconnectedAt) >= Date.parse(reg.lastSeen || 0) - 1000;
     if (!gone && reg.pid && pidAlive(reg.pid) && age < 150000) st = reg.waiting ? "waiting" : "online";
-    return { state: st, client: reg.client || null, pid: reg.pid || null, lastSeen: reg.lastSeen || null, connectedAt: reg.connectedAt || null, disconnectedAt: reg.disconnectedAt || null,
+    return { state: st, via: "mcp", tool: reg.tool || null, client: reg.client || null, pid: reg.pid || null, lastSeen: reg.lastSeen || null, connectedAt: reg.connectedAt || null, disconnectedAt: reg.disconnectedAt || null,
       waiting: !!reg.waiting, waitingSince: reg.waitingSince || null, lastTool: reg.lastTool || null, lastToolAt: reg.lastToolAt || null, version: reg.version || null, desk: reg.desk || null };
   };
   const agents = await Promise.all(names.map(async (name) => {
@@ -330,7 +340,7 @@ async function buildSnapshot() {
       desk: { path: dpath, exists, number, port: number ? 4000 + number : null, ...info, dirty: (info.dirtyFiles || []).length, dirtyFiles: (info.dirtyFiles || []).slice(0, 8), classname, classnameOk: classname === name,
         mcp: { claude: mcpCfg(path.join(dpath, ".mcp.json"), root, dpath), cursor: mcpCfg(path.join(dpath, ".cursor", "mcp.json"), root, dpath), antigravity: mcpCfg(path.join(dpath, ".agents", "mcp_config.json"), root, dpath) } },
       holding: cards.filter((c) => c.holder === name && ["doing", "returned"].includes(c.status)).map((c) => c.id),
-      seen: state.seen[name] || null, connection: connection(regs[name]), unread: countMd(path.join(dir, "mail", name)),
+      seen: state.seen[name] || null, connection: connection(regs[name], name), numbered: NUMBERED.test(name), unread: countMd(path.join(dir, "mail", name)),
     };
   }));
 
@@ -351,7 +361,7 @@ async function buildSnapshot() {
   return {
     ok: true, app: APP_VERSION, win: WIN,
     project: { root, name: path.basename(root), main, branch, head, rootDirty, protocol: { project: projectVersion, app: APP_VERSION, outdated: cmpVersion(projectVersion, APP_VERSION) < 0 } },
-    board, boardError, check, cards, agents, strangers: strangers.map(connection), tray: state.tray, glue, glueLog,
+    board, boardError, check, cards, agents, strangers: strangers.map((r) => connection(r, "")), start: { gate: !!state.gate, started: state.started || null }, tray: state.tray, glue, glueLog,
     mail: { inbox, read, sent: sent.slice(-60) }, log: log.slice(-500), stats: computeStats(board, state, log),
     lead: typeof board?.lead === "string" && board.lead ? { name: board.lead, round: Number.isInteger(board.lead_round) ? board.lead_round : 15, closed: board.closed === true, goal: typeof board.goal === "string" ? board.goal : "", started: readJSON(path.join(dir, "lead.json"), null)?.started || null } : null,
     news: readNews(dir), a2a: readA2A(dir, cards),
@@ -682,7 +692,7 @@ function copyTemplates(root) {
   return changed;
 }
 
-async function applyWizard({ path: target, board, createDesks = true }) {
+async function applyWizard({ path: target, board, createDesks = true, desks = 0 }) {
   const steps = [], step = (text, ok = true) => steps.push({ text, ok });
   const abs = path.resolve(String(target || "").trim());
   if (!abs || abs === path.parse(abs).root) throw httpError(400, "Choose a project folder (not a whole drive).");
@@ -720,8 +730,9 @@ async function applyWizard({ path: target, board, createDesks = true }) {
   const opened = await openProject(root);
   if (!opened.ok) throw httpError(500, `The project could not be opened: ${opened.reason}`);
   let job = null;
-  const names = Object.keys(board.agents || {});
-  if (createDesks && names.length) { job = startJob(`Set up desks for ${names.join(", ")}`, ["desk", names.join(",")], { glueLog: false }); step(`Setting up desks for ${names.join(", ")}…`); }
+  const names = Object.keys(board.agents || {}), count = Number(desks) || 0;
+  if (createDesks && count >= 1 && count <= 50) { job = startJob(`Make ${count} desks`, ["desk", String(count)], { glueLog: false }); step(`Making ${count} desks: desk-1${count > 1 ? ` … desk-${count}` : ""}…`); }
+  else if (createDesks && names.length) { job = startJob(`Set up desks for ${names.join(", ")}`, ["desk", names.join(",")], { glueLog: false }); step(`Setting up desks for ${names.join(", ")}…`); }
   return { ok: true, root, steps, job };
 }
 
@@ -812,6 +823,18 @@ const routes = {
     const names = (Array.isArray(b.names) ? b.names : [b.name]).map(String).filter(Boolean);
     if (!names.length) throw httpError(400, "Which agent?");
     return { job: startJob(`Set up the desk for ${names.join(", ")}`, ["desk", names.join(",")], { glueLog: false }) };
+  },
+  "POST /api/desks": async (b) => { // numbered desks: desk-1 … desk-n (adding more keeps the ones you have)
+    needProject(); needProtocol("1.8.0");
+    const n = Number(b.count);
+    if (!Number.isInteger(n) || n < 1 || n > 50) throw httpError(400, "How many desks? 1 to 50.");
+    return { job: startJob(`Make ${n} desks`, ["desk", String(n)], { glueLog: false }) };
+  },
+  "POST /api/start": async () => {
+    needProject(); needProtocol("1.8.0");
+    const r = await runClass(["start"]); kick();
+    if (r.code) throw httpError(400, (r.stderr || r.stdout).replace(/^class: /, "").trim());
+    return { ok: true, output: r.stdout.trim() };
   },
   "POST /api/verify": async (b) => verifyAgent(needName(b.name)),
   "GET /api/connect": async (_, url) => agentConfig(needName(url.searchParams.get("name"))),

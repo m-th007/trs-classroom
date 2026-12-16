@@ -25,17 +25,34 @@ export function unmount() { V = null; }
 export function update(app, prev, opts = {}) {
   if (!V || !app.S?.ok) return;
   const S = app.S;
-  const sig = JSON.stringify([S.agents, S.board?.roles && Object.keys(S.board.roles), S.board?.badge_info, S.strangers, S.project.protocol, S.lead, S.a2a, app.ui.desks, opts.tick ? Date.now() : 0]);
+  const sig = JSON.stringify([S.agents, S.start, S.board?.roles && Object.keys(S.board.roles), S.board?.badge_info, S.strangers, S.project.protocol, S.lead, S.a2a, app.ui.desks, opts.tick ? Date.now() : 0]);
   if (sig === V.sig) return;
   V.sig = sig;
   const on = S.agents.filter((a) => a.connection.state === "online" || a.connection.state === "waiting").length;
-  replace(V.summary, h("p", {}, S.agents.length ? `${plural(S.agents.length, "agent")}, ${on} connected now${S.lead ? ` · ${S.lead.name} leads the class` : ""}` : "No agents yet. Add one below: each agent gets its own desk folder next to your project."));
+  replace(V.summary, h("p", {}, S.agents.length ? `${plural(S.agents.length, "desk")}, ${on} connected now${S.lead ? ` · ${S.lead.name} leads the class` : ""}` : "No desks yet."), startBar(app));
   renderA2A(app);
   replace(V.grid, S.agents.map((a) => deskTile(app, a)));
   replace(V.extra, S.strangers.length ? h("div", { class: "note ink" }, icon("plug", { size: 16 }),
     h("p", {}, `${plural(S.strangers.length, "connection")} came from a folder that does not say which agent it is (${list(S.strangers.map((x) => x.desk || "unknown folder"))}). Open that agent's tile and press Set up the desk, then reconnect it.`)) : null);
   refreshAddHints(app);
 }
+
+// ------------------------------------------------------------------ numbered desks and the Start button (v1.8)
+const deskNo = (n) => (/^desk-(\d+)$/.exec(n) || [])[1] | 0;
+function startBar(app) {
+  const S = app.S, busy = app.ui.desks.busy, v18 = !S.project.protocol.outdated && cmpVer(S.project.protocol.project, "1.8.0") >= 0;
+  if (!v18) return null;
+  const numbered = S.agents.filter((a) => a.numbered), most = Math.max(0, ...numbered.map((a) => deskNo(a.name)));
+  const make = async (count) => { busy.make = true; update(app); const r = await app.run(POST("/api/desks", { count })); if (r?.job) app.track(r.job); setTimeout(() => { delete busy.make; V && update(app); }, 1500); };
+  const add = h("button", { type: "button", class: "btn ghost small", disabled: !!busy.make, onclick: () => make(most ? most + 1 : 3) }, icon("plus", { size: 14 }), busy.make ? "Making…" : most ? `Add a desk (desk-${most + 1})` : "Make 3 desks");
+  if (!S.start?.gate || S.start.started) return h("div", { class: "row-actions" }, S.start?.started ? h("span", { class: "muted" }, `Started ${clock(S.start.started)}`) : null, add);
+  const workers = S.agents.filter((a) => S.lead?.name !== a.name), on = workers.filter((a) => ["online", "waiting"].includes(a.connection.state)).length;
+  const go = async () => { busy.start = true; update(app); await app.run(POST("/api/start", {}), { ok: (r) => r.output.split("\n")[0] }); delete busy.start; V && update(app); };
+  return h("div", { class: "start-bar" },
+    h("p", {}, h("strong", {}, "The class waits for you. "), `${on} of ${plural(workers.length, "desk")} connected. Open each desk folder in any tool and type `, h("code", {}, "connect"), " (", h("strong", { lang: "ar", dir: "rtl" }, "اتصل"), "), then press Start: everybody begins together."),
+    h("button", { type: "button", class: "btn primary", disabled: !!busy.start, onclick: go }, icon("play", { size: 14 }), busy.start ? "Starting…" : on ? "Start" : "Start anyway"), add);
+}
+const cmpVer = (a, b) => { const pa = String(a || "0").split(".").map(Number), pb = String(b).split(".").map(Number); for (let i = 0; i < 3; i++) { const d = (pa[i] || 0) - (pb[i] || 0); if (d) return d; } return 0; };
 
 const LAMP = {
   online: { cls: "on", text: "Connected" },
@@ -48,7 +65,7 @@ function deskTile(app, a) {
   const busy = app.ui.desks.busy[a.name];
   const problems = [];
   if (!a.badgesOk) problems.push(h("li", { class: "bad" }, icon("x", { size: 14 }), `It may only take ${list(a.unknownBadges.map((b) => `"${b}"`))} cards, and that badge is not on the board.`));
-  if (a.listed === false) problems.push(h("li", { class: "bad" }, icon("x", { size: 14 }), "It is not on the board's list of agents, so class.mjs refuses it. ",
+  if (a.listed === false && !a.numbered) problems.push(h("li", { class: "bad" }, icon("x", { size: 14 }), "It is not on the board's list of agents, so class.mjs refuses it. ",
     h("button", { type: "button", class: "link", onclick: () => saveAgents(app, (ag) => { ag[a.name] = { tool: a.tool || null }; }, `Added ${a.name} to the list.`) }, "Add it to the list")));
   if (!a.desk.exists) problems.push(h("li", { class: "bad" }, icon("x", { size: 14 }), "It has no desk folder yet."));
   else {
@@ -78,7 +95,7 @@ function deskTile(app, a) {
       a.badge ? h("span", { class: "chip", style: { "--chip": color }, title: "The badge of the card it holds" }, h("span", { class: "chip-dot" }), a.badge) : null,
       h("span", { class: ["lamp", lamp.cls] }, h("span", { class: "lamp-dot", "aria-hidden": "true" }), lampText)),
     h("dl", { class: "desk-facts" },
-      h("dt", {}, "Tool"), h("dd", {}, toolSel),
+      h("dt", {}, "Tool"), h("dd", {}, a.numbered && !a.listed ? (conn.tool ? toolLabel(conn.tool) : h("span", { class: "muted" }, "the tool you open here")) : toolSel),
       h("dt", {}, "Takes"), h("dd", {}, isLead ? "no cards: it plans the board and watches the class" : a.badges ? `cards of ${list(a.badges)}` : "any card"),
       h("dt", {}, "Holding"), h("dd", {}, holdingAll),
       h("dt", {}, "Last call"), h("dd", {}, lastTool),
@@ -94,8 +111,8 @@ function deskTile(app, a) {
       h("button", { type: "button", class: "btn ghost small", onclick: () => connectDialog(app, a) }, icon("plug", { size: 14 }), "How to connect"),
       h("button", { type: "button", class: "btn ghost small", disabled: busy === "verify" || !a.desk.exists || S.project.protocol.outdated, title: S.project.protocol.outdated ? "Update the protocol files first" : null, onclick: () => verify(app, a.name) }, icon("check", { size: 14 }), busy === "verify" ? "Checking…" : "Check the connection"),
       h("button", { type: "button", class: "btn ghost small", onclick: () => composeMail(app, a.name) }, icon("mail", { size: 14 }), "Mail"),
-      a.listed && (isLead || !S.cards.some((c) => c.holder === a.name && WORN.includes(c.status))) ? h("button", { type: "button", class: "btn ghost small", onclick: () => toggleLead(app, a, isLead) }, icon("compass", { size: 14 }), isLead ? "Stop leading" : "Make it the lead") : null,
-      a.listed ? h("button", { type: "button", class: "btn ghost small danger-text", onclick: () => removeAgent(app, a) }, "Remove from the list") : null));
+      (a.listed || (a.numbered && a.listed === null)) && (isLead || !S.cards.some((c) => c.holder === a.name && WORN.includes(c.status))) ? h("button", { type: "button", class: "btn ghost small", onclick: () => toggleLead(app, a, isLead) }, icon("compass", { size: 14 }), isLead ? "Stop leading" : "Make it the lead") : null,
+      a.listed && !a.numbered ? h("button", { type: "button", class: "btn ghost small danger-text", onclick: () => removeAgent(app, a) }, "Remove from the list") : null));
 }
 function verifyView(vr) {
   if (vr.error) return h("div", { class: "verify bad" }, h("p", {}, vr.error));
@@ -231,7 +248,11 @@ async function connectDialog(app, a) {
   draw();
   dialog({ title: `Connect ${a.name}`, wide: true, body: h("div", {},
     !a.desk.exists ? h("div", { class: "note red" }, icon("alert", { size: 16 }), h("p", {}, "This agent has no desk yet. Close this and press Set up the desk first.")) : null,
-    h("p", { class: "hint" }, "Open the tool on the agent's desk folder, never on your project folder."), tabs, pane),
+    h("div", { class: "note glue" }, icon("plug", { size: 16 }), h("div", {},
+      h("p", {}, h("strong", {}, "The simple way: "), "open this folder in any tool (Claude Code, Cursor, Antigravity…) and type ", h("code", {}, "connect"), " (or ", h("strong", { lang: "ar", dir: "rtl" }, "اتصل"), "). The agent reads the rules, sets itself up and shows as connected here."),
+      h("div", { class: "path-row" }, h("code", { dir: "ltr" }, a.desk.path), copyButton(a.desk.path, "Copy")))),
+    h("details", {}, h("summary", {}, "Details for each tool (the classroom tools over MCP: optional)"),
+      h("p", { class: "hint" }, "Open the tool on the agent's desk folder, never on your project folder."), tabs, pane)),
     actions: [{ label: "Close", kind: "primary", onClick: (c) => c() }] });
 }
 

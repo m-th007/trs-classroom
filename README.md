@@ -11,18 +11,31 @@ Claude Code, Cursor and Antigravity (or any agent that can run a command or use 
 
 ## Quick start
 
-```bash
-# in your project (a Git repository with a test command)
-copy class.mjs, AGENTS.md, CLAUDE.md, skills/ and board.json into it, commit them
-node class.mjs desk claude,cursor,agy     # one desk per agent, with MCP settings
-node teacher.mjs                          # optional: the Teacher's Desk app (http://127.0.0.1:4747)
-```
+Easiest: run `node teacher.mjs` (the Teacher's Desk, http://127.0.0.1:4747), choose **Set up a project**, pick the folder, the test command, the badges and **how many desks**. Then:
 
-Open each agent in its desk and tell it: *"You are claude in this classroom. Read skills/classroom/SKILL.md and follow it."*
+1. Open any desk folder (`<project>-desk-1`, `-desk-2`…) in any tool: Claude Code, Cursor, Antigravity…
+2. Type **connect** (or «اتصل»). The agent runs `node class.mjs connect --tool <its tool>`, sets up its classroom tools by itself, and shows as connected on the Desks page.
+3. Press **Start** on the Desks page: everybody begins together.
+
+From a terminal instead:
+
+```bash
+# in your project (a Git repository with a test command), with class.mjs, AGENTS.md, CLAUDE.md, skills/ and board.json committed
+node class.mjs desk 3      # desk-1, desk-2, desk-3 next to the project; the class waits for start
+# … open each desk in a tool and say "connect" …
+node class.mjs start
+```
 
 - **The rules, explained for a ten-year-old (in Arabic):** [`PROTOCOL.md`](PROTOCOL.md)
 - **Step by step for the human (Arabic):** [`START.md`](START.md)
 - **For the agents:** [`skills/classroom/SKILL.md`](skills/classroom/SKILL.md)
+
+## What's new in 1.8 — one word to connect
+
+- **Numbered desks:** `desk 3` (or the wizard's desk count) makes `desk-1 … desk-3`. Desks have no owner: any tool may sit at any desk, and the desk's name is the agent's name. No list of agents is needed.
+- **`connect`:** the human types *connect* (or «اتصل») in a desk; the agent runs `node class.mjs connect --tool <tool>`. It learns its name, desk and port, its classroom tools (MCP) are set up for its tool (Claude Code: pre-approved in the desk's own `.claude/settings.local.json`; Antigravity: `.agents/mcp_config.json`), and it shows as connected on the Desks page, also when it works with the commands only (Cursor turns on a project's MCP only by hand, so there it simply uses the commands).
+- **Start:** numbered desks wait until the teacher presses **Start** (or runs `start`), so everybody begins together and no early agent takes all the cards. `desk 3 --now` skips the wait.
+- Agents working with the commands are shown as connected too: `take --wait` keeps them alive on the Desks page.
 
 ## A minimal `board.json`
 

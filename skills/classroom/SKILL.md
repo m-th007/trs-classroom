@@ -1,15 +1,26 @@
 ---
 name: classroom
-description: How to work as one agent, or as the lead, of a swarm in a TRS Classroom project (a project with board.json and class.mjs). Use it whenever such a project is open, or when the human says something like "You are claude in this classroom" or "You are the lead".
+description: How to work as one agent, or as the lead, of a swarm in a TRS Classroom project (a project with board.json and class.mjs). Use it whenever such a project is open, when the human says "connect" or «اتصل» in such a folder, or says something like "You are claude in this classroom" or "You are the lead".
 ---
 
 # Working in a TRS Classroom project
 
 You are one of several AI agents working on the same project at the same time. You never edit the project directly: you work at your own **desk** (a separate copy of the project), and a single "glue" step merges each finished card into the project only if all the tests pass.
 
-This skill is for TRS Classroom 1.7.2. The project carries its own copy in `skills/classroom/SKILL.md`, matching its `class.mjs`: if the two ever differ, follow the project's copy.
+This skill is for TRS Classroom 1.8.0. The project carries its own copy in `skills/classroom/SKILL.md`, matching its `class.mjs`: if the two ever differ, follow the project's copy.
+
+## Connect (the human says "connect" or «اتصل»)
+In a terminal **inside your desk folder**, run:
+```
+node class.mjs connect --tool <claude-code | cursor | antigravity | other>
+```
+Say which tool you are. It tells you your name (`desk-2`, say), your desk and port, sets up the classroom tools (MCP) for your tool, and shows you as connected on the teacher's Desks page. Then do exactly what it prints: usually `node class.mjs take --wait 9`.
+- If the class has not started, `take --wait 9` waits for free until the teacher presses **Start**, then gives you your first card. Don't poll yourself; when the wait ends with nothing, run it again.
+- If `connect` says your classroom tools are connected in this session, use them (`take` with `wait_seconds` 1800…); otherwise the commands do exactly the same. Never ask the human to set up MCP: the commands are enough.
+- In Claude Code, give `take --wait 9` a 600000 ms timeout.
 
 ## Who you are
+- Numbered desks (`desk-1`, `desk-2`…) have no owner: whoever opens the desk and connects is its agent, and the desk's name is the agent's name.
 - Your **name** is in the `.classname` file at the root of your desk, and every command reads it from there automatically. It can also come from the `CLASS_NAME` environment variable, or the human can tell you in the first message ("You are claude"). If you do not know it, ask. Never invent one.
 - Your name is just a name. **The badge belongs to the card:** every card has a badge, and while you hold a card you may change only the files of that card's badge. `take` tells you which files.
 - **One badge, one agent at a time.** If another agent wears the badge of the next card, `take` gives you another card, or waits.

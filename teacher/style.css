@@ -680,3 +680,8 @@ body:has(.savebar.show) .toasts { bottom: 92px; }
 .a2a-state.s-asked-back { background: var(--gold-wash); color: #7a5306; }
 .a2a-state.s-done { background: var(--glue); color: #fff; }
 .a2a-state.s-declined, .a2a-state.s-failed { background: var(--red-wash); color: var(--red); }
+
+/* v1.8: numbered desks wait for Start */
+.start-bar { flex-basis: 100%; display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 12px 14px; border-radius: 12px; background: var(--glue-bg, #EAF6EF); border: 1px solid var(--glue-line, #BFE3CD); color: var(--ink-1, inherit); }
+.start-bar p { flex: 1 1 320px; margin: 0; }
+.check { display: flex; align-items: center; gap: 8px; font-weight: 500; margin: 6px 0; }

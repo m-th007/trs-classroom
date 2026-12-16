@@ -105,6 +105,8 @@ export function sentence(e) {
     case "OK": return `You approved ${card}`;
     case "GIVE": return `You gave ${card} from ${e.from} to ${e.to}`;
     case "DESK": return `You set up the desk for ${e.name}`;
+    case "CONNECT": return `${who} connected${e.tool ? ` from ${{ "claude-code": "Claude Code", cursor: "Cursor", antigravity: "Antigravity" }[e.tool] || "another tool"}` : ""}${e.via === "mcp" ? " (classroom tools)" : ""}`;
+    case "START": return "You started the class";
     case "MAIL": return `${who} sent mail to ${Array.isArray(e.to) && e.to.length ? list(e.to) : "nobody"}`;
     case "STICK_TAKEN_FROM_SILENT_HOLDER": return "The glue stick was taken back from a holder that went silent";
     case "REFUSED": return `${who} tried to hand in ${card} with files outside its badge${Array.isArray(e.files) ? ` (${e.files.slice(0, 4).join(", ")})` : ""}`;
@@ -138,7 +140,7 @@ export function sentence(e) {
 }
 export const EVENT_KIND = {
   TAKE: "work", DONE: "work", RETURNED: "glue", GOLD_WAIT: "glue", FOLDER_WAIT: "glue", LANDED: "glue", STICK_TAKEN_FROM_SILENT_HOLDER: "glue",
-  OK: "teacher", GIVE: "teacher", DESK: "teacher", MAIL: "mail", REFUSED: "work", REFUSED_TESTS: "work", TO_LEAD: "glue", FINISH: "teacher",
+  OK: "teacher", GIVE: "teacher", DESK: "teacher", START: "teacher", CONNECT: "work", MAIL: "mail", REFUSED: "work", REFUSED_TESTS: "work", TO_LEAD: "glue", FINISH: "teacher",
   LEAD_START: "lead", PLAN: "lead", A2A_START: "lead", A2A_STOP: "lead", A2A_KEY: "lead", A2A_KEY_REMOVED: "lead", A2A_PEER: "lead", A2A_PEER_REMOVED: "lead",
   A2A_IN: "lead", A2A_REPLY: "lead", A2A_OUT: "lead", A2A_CANCEL: "lead", A2A_DONE: "lead",
   NEWS_STUCK: "lead", NEWS_HELD: "lead", NEWS_TESTS: "lead", NEWS_REFUSED: "lead", NEWS_IDLE: "lead", NEWS_STAGE: "lead", NEWS_ALL_DONE: "lead", NEWS_REQUEST: "lead", NEWS_CANCELED: "lead",

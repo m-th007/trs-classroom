@@ -54,6 +54,7 @@ export function replace(el, ...kids) { // swap the contents and keep keyboard fo
 const ICONS = {
   star: "M12 2.8l2.75 5.95 6.5.73-4.85 4.42 1.33 6.4L12 17.06l-5.73 3.24 1.33-6.4L2.75 9.48l6.5-.73z",
   check: "M4.5 12.5l5 5L19.5 7",
+  play: "M8 5.5v13l10.5-6.5z",
   x: "M6 6l12 12M18 6L6 18",
   folder: "M3 6.5h6l2 2h10v10.5H3z",
   mail: "M3 6h18v12H3zM3.5 6.5l8.5 7 8.5-7",
