@@ -108,6 +108,9 @@ export function sentence(e) {
     case "MAIL": return `${who} sent mail to ${Array.isArray(e.to) && e.to.length ? list(e.to) : "nobody"}`;
     case "STICK_TAKEN_FROM_SILENT_HOLDER": return "The glue stick was taken back from a holder that went silent";
     case "REFUSED": return `${who} tried to hand in ${card} with files outside its badge${Array.isArray(e.files) ? ` (${e.files.slice(0, 4).join(", ")})` : ""}`;
+    case "REFUSED_TESTS": return `${who} tried to hand in ${card} with changed or deleted tests that were already on main${Array.isArray(e.files) ? ` (${e.files.slice(0, 4).join(", ")})` : ""}`;
+    case "TO_LEAD": return `${card[0].toUpperCase()}${card.slice(1)} failed its tests ${e.fails || 2} times and was parked for the lead`;
+    case "FINISH": return `${who} finished the project: the desks were removed`;
     case "LEAD_START": return `${who} started leading the class`;
     case "PLAN": { const parts = [e.added?.length && `added ${plural(e.added.length, "card")}`, e.changed?.length && `changed ${list(e.changed.map((x) => `card ${x}`))}`, e.cancelled?.length && `cancelled ${list(e.cancelled.map((x) => `card ${x}`))}`, e.removed?.length && `removed ${list(e.removed.map((x) => `card ${x}`))}`, e.badgesAdded?.length && `added badge ${list(e.badgesAdded)}`, e.badgesChanged?.length && `changed badge ${list(e.badgesChanged)}`, e.agents?.length && `changed what ${list(e.agents)} may take`, e.closed].filter(Boolean); return `${who} changed the board${parts.length ? ": " + parts.join(", ") : ""}`; }
     case "A2A_START": return `You turned A2A on${e.url ? ` at ${e.url}` : ""}`;
@@ -121,7 +124,9 @@ export function sentence(e) {
     case "A2A_OUT": return `${who} mailed ${e.to} (outside, A2A)`;
     case "A2A_CANCEL": return `${who} (outside, A2A) canceled its task`;
     case "A2A_DONE": return `A request from ${e.to} is done: its cards are glued`;
-    case "NEWS_STUCK": return `Card ${e.card} came back to ${e.agent} ${e.returns} times: it may be too big or unclear`;
+    case "NEWS_STUCK": return e.parked ? `Card ${e.card} failed its tests ${e.returns} times (${e.agent}): parked for the lead` : `Card ${e.card} came back to ${e.agent} ${e.returns} times: it may be too big or unclear`;
+    case "NEWS_HELD": return `Card ${e.card} has been with ${e.agent} for ${plural(e.minutes, "minute")}${e.changes ? ", with work not handed in" : ""}`;
+    case "NEWS_TESTS": return `${e.agent} tried to change tests already on main with card ${e.card}`;
     case "NEWS_REFUSED": return `${e.agent}'s hand-in of card ${e.card} was refused (files outside badge ${e.role})`;
     case "NEWS_IDLE": return `${e.agent} waited ${plural(e.minutes, "minute")} for a card: ${e.why}`;
     case "NEWS_STAGE": return `Stage ${e.stage} is glued${e.next ? `; stage ${e.next} starts` : ""}`;
@@ -133,12 +138,12 @@ export function sentence(e) {
 }
 export const EVENT_KIND = {
   TAKE: "work", DONE: "work", RETURNED: "glue", GOLD_WAIT: "glue", FOLDER_WAIT: "glue", LANDED: "glue", STICK_TAKEN_FROM_SILENT_HOLDER: "glue",
-  OK: "teacher", GIVE: "teacher", DESK: "teacher", MAIL: "mail", REFUSED: "work",
+  OK: "teacher", GIVE: "teacher", DESK: "teacher", MAIL: "mail", REFUSED: "work", REFUSED_TESTS: "work", TO_LEAD: "glue", FINISH: "teacher",
   LEAD_START: "lead", PLAN: "lead", A2A_START: "lead", A2A_STOP: "lead", A2A_KEY: "lead", A2A_KEY_REMOVED: "lead", A2A_PEER: "lead", A2A_PEER_REMOVED: "lead",
   A2A_IN: "lead", A2A_REPLY: "lead", A2A_OUT: "lead", A2A_CANCEL: "lead", A2A_DONE: "lead",
-  NEWS_STUCK: "lead", NEWS_REFUSED: "lead", NEWS_IDLE: "lead", NEWS_STAGE: "lead", NEWS_ALL_DONE: "lead", NEWS_REQUEST: "lead", NEWS_CANCELED: "lead",
+  NEWS_STUCK: "lead", NEWS_HELD: "lead", NEWS_TESTS: "lead", NEWS_REFUSED: "lead", NEWS_IDLE: "lead", NEWS_STAGE: "lead", NEWS_ALL_DONE: "lead", NEWS_REQUEST: "lead", NEWS_CANCELED: "lead",
 };
-export const eventTone = (e) => ({ RETURNED: "red", GOLD_WAIT: "gold", FOLDER_WAIT: "gold", LANDED: "glue", REFUSED: "red", NEWS_STUCK: "red", NEWS_REFUSED: "red", NEWS_IDLE: "gold", NEWS_REQUEST: "gold", NEWS_STAGE: "glue", NEWS_ALL_DONE: "glue" }[e.event] || "ink");
+export const eventTone = (e) => ({ REFUSED_TESTS: "red", TO_LEAD: "red", NEWS_HELD: "gold", NEWS_TESTS: "red", RETURNED: "red", GOLD_WAIT: "gold", FOLDER_WAIT: "gold", LANDED: "glue", REFUSED: "red", NEWS_STUCK: "red", NEWS_REFUSED: "red", NEWS_IDLE: "gold", NEWS_REQUEST: "gold", NEWS_STAGE: "glue", NEWS_ALL_DONE: "glue" }[e.event] || "ink");
 
 // phases of each card through time, from the log (for the timeline on the Stats page)
 export const PHASES = [
@@ -146,6 +151,7 @@ export const PHASES = [
   { id: "tray", label: "In the tray" },
   { id: "you", label: "Waiting for you" },
   { id: "back", label: "Back with the agent" },
+  { id: "lead", label: "Parked for the lead" },
 ];
 export function cardPhases(S) {
   const byCard = new Map();
@@ -172,6 +178,7 @@ export function cardPhases(S) {
       else if (e.event === "OK") start("tray", e.ts);
       else if (e.event === "RETURNED") { returns++; start("back", e.ts, e.reason); }
       else if (e.event === "GIVE") start("back", e.ts, `given to ${e.to}`);
+      else if (e.event === "TO_LEAD") start("lead", e.ts, "its tests failed twice");
       else if (e.event === "LANDED") { if (open) { open.end = e.ts; segs.push(open); } open = null; }
     }
     if (open) { open.end = nowIso; open.live = true; segs.push(open); }

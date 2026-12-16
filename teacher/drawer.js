@@ -108,6 +108,12 @@ function actions(app, c) {
           } }, "Give the card")]
           : h("p", { class: "hint" }, `No other agent may take ${c.role} cards. Add an agent on the Desks page, or let one take ${c.role} cards in the editor (Agents).`)),
       h("div", { class: "row-actions" }, h("button", { type: "button", class: "btn ghost small", onclick: () => composeMail(app, c.holder, `About card ${c.id}: `) }, icon("mail", { size: 14 }), `Mail ${c.holder}`), editLink)].filter(Boolean));
+  } else if (c.status === "lead-wait") {
+    box.append(...[
+      c.reason ? whyBack(c.reason) : null,
+      h("p", {}, `Its tests failed ${c.fails || 2} times, so it is parked for ${S.board?.lead ? `the lead (${S.board.lead})` : "you"} instead of going back again. Change the card — clarify what it says, give it another badge or agent, or cancel it and add smaller cards. A changed card starts again for any free agent; the earlier work stays on a branch for it.`),
+      h("div", { class: "row-actions" }, h("a", { class: "btn primary small", href: `#/editor/cards?card=${encodeURIComponent(c.id)}`, onclick: () => close() }, "Change it in the editor"),
+        c.holder ? h("button", { type: "button", class: "btn ghost small", onclick: () => composeMail(app, c.holder, `About card ${c.id}: `) }, icon("mail", { size: 14 }), `Mail ${c.holder}`) : null)].filter(Boolean));
   } else if (c.status === "ready") {
     const wearers = c.agent ? agentsWearing(S, c.role).filter((a) => a.name === c.agent) : agentsWearing(S, c.role);
     box.append(h("p", {}, c.badgeWorn ? `It waits for the ${c.role} badge: ${c.badgeWorn.holder} wears it for card ${c.badgeWorn.card}. One badge is worn by one agent at a time, so the two never change the same files.`

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// TRS Classroom v1.7.1 — class.mjs
+// TRS Classroom v1.7.2 — class.mjs
 // Many AI agents, one Git project, no collisions. Rules: PROTOCOL.md. Agents: skills/classroom/SKILL.md
 // Zero dependencies. Node >= 18, Git >= 2.20.
 //
@@ -44,7 +44,7 @@ import readline from "node:readline";
 import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-const VERSION = "1.7.1";
+const VERSION = "1.7.2";
 const SCRIPT = fileURLToPath(import.meta.url);
 const TICK_MS = Number(process.env.CLASS_TICK_SEC || 10) * 1000;   // glue stick "tick"
 const STALE_MS = Number(process.env.CLASS_STALE_SEC || 120) * 1000; // silent this long = holder is dead
@@ -79,26 +79,41 @@ const lines = (s) => (s ? s.split("\n").map((x) => x.trim()).filter(Boolean) : [
 const uniq = (a) => [...new Set(a)];
 const clamp = (n, lo, hi) => Math.max(lo, Math.min(hi, Number.isFinite(Number(n)) ? Number(n) : lo));
 
+const GIT_TIMEOUT_MS = Number(process.env.CLASS_GIT_TIMEOUT_SEC || 600) * 1000; // generous: a big checkout or merge can be slow, a hung git must not freeze the class
+const timedOut = (e) => e && (e.code === "ETIMEDOUT" || (e.signal && e.status === null));
 function git(cwd, args, { allowFail = false } = {}) {
-  try { return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim(); }
+  try { return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: GIT_TIMEOUT_MS }).trim(); }
   catch (e) {
     if (allowFail) return null;
+    if (timedOut(e)) die(`git ${args.join(" ")} did not finish within ${Math.round(GIT_TIMEOUT_MS / 60000)} min in ${cwd} (stopped). Is something holding the repository (another git, an editor, an antivirus)? Try again.`);
     die(`git ${args.join(" ")} failed in ${cwd}:\n${String(e.stderr || e.message).trim()}`);
   }
 }
-const gitRaw = (cwd, args) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }); // no trim (porcelain needs its leading spaces)
-const gitOk = (cwd, args) => { try { execFileSync("git", args, { cwd, stdio: "ignore" }); return true; } catch { return false; } };
+const gitRaw = (cwd, args) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: GIT_TIMEOUT_MS }); // no trim (porcelain needs its leading spaces)
+const gitOk = (cwd, args) => { try { execFileSync("git", args, { cwd, stdio: "ignore", timeout: GIT_TIMEOUT_MS }); return true; } catch { return false; } };
 
-function runShell(cmd, cwd, env = {}) { // async on purpose: never freeze the glue tick
+function killTree(p) { // the shell AND what it started (a test runner): on Windows child.kill() stops cmd.exe only
+  try {
+    if (WIN) execFileSync("taskkill", ["/pid", String(p.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true, timeout: 30000 });
+    else process.kill(-p.pid, "SIGKILL"); // the whole process group (spawned detached)
+  } catch { try { p.kill("SIGKILL"); } catch {} }
+}
+function runShell(cmd, cwd, env = {}, timeoutMs = 0) { // async on purpose: never freeze the glue tick
   return new Promise((resolve) => {
-    const p = spawn(cmd, { cwd, shell: true, env: { ...process.env, ...env }, windowsHide: true });
-    let buf = "", head = "";
+    const p = spawn(cmd, { cwd, shell: true, env: { ...process.env, ...env }, windowsHide: true, detached: !WIN });
+    let buf = "", head = "", late = false;
     const add = (d) => { buf += d; if (head.length < 40000) head += String(d).slice(0, 40000 - head.length); if (buf.length > 200000) buf = buf.slice(-100000); };
     p.stdout.on("data", add); p.stderr.on("data", add);
-    p.on("error", (e) => resolve({ ok: false, code: -1, tail: String(e) }));
-    p.on("close", (code) => resolve({ ok: code === 0, code, tail: failText(head, buf) }));
+    const timer = timeoutMs > 0 ? setTimeout(() => { late = true; killTree(p); }, timeoutMs) : null;
+    p.on("error", (e) => { if (timer) clearTimeout(timer); resolve({ ok: false, code: -1, tail: String(e) }); });
+    p.on("close", (code) => {
+      if (timer) clearTimeout(timer);
+      if (late) return resolve({ ok: false, code: -1, timedOut: true, tail: `Stopped after ${timeoutMs >= 60000 ? `${Math.round(timeoutMs / 60000)} min` : `${Math.round(timeoutMs / 1000)} s`} ("timeout" on the board): the command did not finish — a test that hangs (waits for input, a server that never stops, an endless loop)?\n${failText(head, buf)}`.trim() });
+      resolve({ ok: code === 0, code, tail: failText(head, buf) });
+    });
   });
 }
+const cmdTimeout = () => (Number(B?.timeout) > 0 ? Number(B.timeout) : 30) * 60000; // board "timeout": minutes for test and setup (default 30)
 // what a failed command said, in at most 3 KB: the FIRST failure (where things went wrong) and the last lines (the summary)
 const FAIL_STRONG = /^\s*not ok\b|^\s*[✗✖×]\s|^\s*FAIL\b|^\s*●\s|^E\s{2,}|Traceback \(most recent|^panic:|^error(\[|:)|^\s*\d+\) /; // TAP, jest/vitest, pytest, Python, Go, Rust, mocha
 const ERR_RE = /(error|fail|failed|failing|exception|assert|traceback|panic|cannot find|not defined|expected)/i;
@@ -123,7 +138,11 @@ function globRe(g) {
   let s = "";
   for (let i = 0; i < g.length; i++) {
     const c = g[i];
-    if (c === "*" && g[i + 1] === "*") { s += ".*"; i++; if (g[i + 1] === "/") i++; }
+    if (c === "*" && g[i + 1] === "*") {
+      i++;
+      if (g[i + 1] === "/") { s += "(?:.*/)?"; i++; } // "**/" = any folders, or none: whole folder names only (src/contest is not test/)
+      else s += ".*";                                  // "**" at the end = everything below
+    }
     else if (c === "*") s += "[^/]*";
     else if (c === "?") s += "[^/]";
     else s += c.replace(/[.+^${}()|[\]\\]/g, "\\$&");
@@ -161,6 +180,7 @@ function effectiveAfter(cards) {
 const [, , CMD, ...rest] = process.argv;
 const POS = [], OPT = {};
 for (let i = 0; i < rest.length; i++) {
+  if (rest[i] === "--") { POS.push(...rest.slice(i + 1)); break; } // after "--" everything is text, even "--force"
   if (rest[i].startsWith("--")) { const k = rest[i].slice(2); OPT[k] = rest[i + 1] && !rest[i + 1].startsWith("--") ? rest[++i] : true; }
   else POS.push(rest[i]);
 }
@@ -174,6 +194,7 @@ function checkBoard(b) {
   if (b.test !== undefined && typeof b.test !== "string") E("test", "The test command must be text, like npm test.");
   if (!b.test) W("test", "There is no test command, so the glue cannot tell whether main still works.");
   else if (typeof b.test === "string" && !looksLikeTests(b.test)) W("test", `The test command "${b.test}" looks like a build or install only: the glue can tell that main builds, not that it works. Add real tests (for example npm test) — every guarantee of the classroom rests on them.`);
+  if (b.timeout !== undefined && !(Number.isFinite(b.timeout) && b.timeout > 0)) E("timeout", "\"timeout\" is the minutes a test or setup run may take before it is stopped (a number above 0; 30 when left out).");
   if (b.tests !== undefined && (!Array.isArray(b.tests) || b.tests.some((p) => typeof p !== "string" || !p.trim()))) E("tests", "\"tests\" (which files are tests) must be a list of path patterns like tests/** or **/*.test.js.");
   if (b.setup !== undefined && typeof b.setup !== "string") E("setup", "The setup command must be text, like npm ci.");
   if (b.setup_when !== undefined && (!Array.isArray(b.setup_when) || b.setup_when.some((x) => typeof x !== "string" || !x.trim()))) E("setup_when", "Setup triggers must be a list of file paths.");
@@ -311,7 +332,7 @@ function locate() {
   ROOT = path.resolve(git(top, ["worktree", "list", "--porcelain"]).split("\n")[0].slice("worktree ".length));
   DIR = path.join(path.resolve(ROOT, git(ROOT, ["rev-parse", "--git-common-dir"])), "classroom");
   F = { state: path.join(DIR, "state.json"), lock: path.join(DIR, "state.lock"), glue: path.join(DIR, "glue.lock"), mail: path.join(DIR, "mail"), log: path.join(DIR, "log.jsonl"), setup: path.join(DIR, "setup"), agents: path.join(DIR, "agents"), glueLog: path.join(DIR, "glue.log"),
-    events: path.join(DIR, "events.jsonl"), lead: path.join(DIR, "lead.json"), plans: path.join(DIR, "plans"), a2a: path.join(DIR, "a2a.json"), a2aDir: path.join(DIR, "a2a"), a2aLog: path.join(DIR, "a2a.log") };
+    events: path.join(DIR, "events.jsonl"), boardLock: path.join(DIR, "board.lock"), lead: path.join(DIR, "lead.json"), plans: path.join(DIR, "plans"), a2a: path.join(DIR, "a2a.json"), a2aDir: path.join(DIR, "a2a"), a2aLog: path.join(DIR, "a2a.log") };
   GLUE_DIR = path.join(path.dirname(ROOT), `${path.basename(ROOT)}-glue`);
 }
 const deskDir = (name) => path.join(path.dirname(ROOT), `${path.basename(ROOT)}-desk-${name}`);
@@ -380,10 +401,43 @@ function teacherOnly(cmd) { // agents run inside their desks; the teacher runs i
 
 // ------------------------------------------------------------------ state + the short lock
 const empty = () => ({ cards: {}, desks: {}, seen: {}, tray: [] });
-const readState = () => { try { return { ...empty(), ...JSON.parse(fs.readFileSync(F.state, "utf8")) }; } catch { return empty(); } };
+const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+const BUSY = ["EBUSY", "EPERM", "EACCES", "EAGAIN"]; // Windows: a file held for a moment (antivirus, indexer, another reader)
+function readState() { // a missing file is a new class; ANY other problem stops the command — never an empty state that would be written over the real one
+  let last;
+  for (let i = 0; i < 8; i++) {
+    let text;
+    try { text = fs.readFileSync(F.state, "utf8"); }
+    catch (e) { if (e.code === "ENOENT") return empty(); last = e; if (!BUSY.includes(e.code)) break; sleepSync(25 * (i + 1)); continue; }
+    try { return { ...empty(), ...JSON.parse(text) }; }
+    catch (e) { last = e; sleepSync(25 * (i + 1)); } // writes are atomic (rename), so a bad read is a passing glitch; a file that stays bad is real damage
+  }
+  die(`The class state (${F.state}) cannot be read: ${last?.code || last?.message || last}. Nothing was changed. Try again; if it repeats, the file is damaged — a copy of every earlier board is in .git/classroom/plans, and git keeps every commit.`);
+}
 function writeAtomic(file, text) {
   const t = `${file}.${process.pid}.${crypto.randomBytes(3).toString("hex")}.tmp`;
-  fs.writeFileSync(t, text); fs.renameSync(t, file);
+  fs.writeFileSync(t, text);
+  for (let i = 0; ; i++) {
+    try { fs.renameSync(t, file); return; }
+    catch (e) { if (!BUSY.includes(e.code) || i >= 12) { try { fs.rmSync(t, { force: true }); } catch {} throw e; } sleepSync(15 * (i + 1)); } // retry, never a half-written copy
+  }
+}
+function breakStaleLock(lock, ageMs) { // only one process may judge and remove a stale lock at a time, so nobody removes a lock that was just taken
+  const brk = `${lock}.break`;
+  try { fs.mkdirSync(brk); } catch { try { if (Date.now() - fs.statSync(brk).mtimeMs > 60000) fs.rmSync(brk, { recursive: true, force: true }); } catch {} return; }
+  try { if (Date.now() - fs.statSync(lock).mtimeMs > ageMs) fs.rmSync(lock, { recursive: true, force: true }); } catch {} // re-checked under .break: a fresh lock is never removed
+  finally { fs.rmSync(brk, { recursive: true, force: true }); }
+}
+function withFileLockSync(lock, fn, what = "the board") { // a short lock between processes (board.json, info/exclude), for the CLI and the Teacher's Desk alike
+  fs.mkdirSync(path.dirname(lock), { recursive: true });
+  const until = Date.now() + 20000;
+  for (;;) {
+    try { fs.mkdirSync(lock); break; } catch {}
+    try { if (Date.now() - fs.statSync(lock).mtimeMs > 30000) { breakStaleLock(lock, 30000); continue; } } catch {}
+    if (Date.now() > until) die(`${what} is busy (someone else is changing it), try again in a moment`);
+    sleepSync(20 + Math.random() * 60);
+  }
+  try { return fn(); } finally { fs.rmSync(lock, { recursive: true, force: true }); }
 }
 const writeState = (st) => writeAtomic(F.state, JSON.stringify(st, null, 2));
 async function withLock(fn) { // milliseconds only: never run git merges, setup or tests in here
@@ -391,7 +445,7 @@ async function withLock(fn) { // milliseconds only: never run git merges, setup 
   const until = Date.now() + 20000;
   for (;;) {
     try { fs.mkdirSync(F.lock); break; } catch {}
-    try { if (Date.now() - fs.statSync(F.lock).mtimeMs > 30000) { fs.rmSync(F.lock, { recursive: true, force: true }); continue; } } catch {}
+    try { if (Date.now() - fs.statSync(F.lock).mtimeMs > 30000) { breakStaleLock(F.lock, 30000); continue; } } catch {}
     if (Date.now() > until) die("the classroom is busy, try again in a moment");
     await sleep(20 + Math.random() * 60);
   }
@@ -409,7 +463,9 @@ function news(kind, data = {}) {
 }
 
 // ------------------------------------------------------------------ mail
+const MAILBOX_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/i; // a mailbox is one folder name: no "..", no slashes
 function sendMail(from, to, text, cardId, extra = null) { // extra: header lines, e.g. { "A2A-Task": id } for mail from outside agents
+  if (!MAILBOX_RE.test(String(to))) die(`"${String(to).slice(0, 60)}" is not a mailbox: write to an agent's name, lead, all or teacher.`);
   const d = path.join(F.mail, to, extra?.read ? "read" : ""); fs.mkdirSync(d, { recursive: true });
   const name = `${now().replace(/[:.]/g, "-")}-${String(from).replace(/[^a-zA-Z0-9_-]/g, "_")}-${crypto.randomBytes(2).toString("hex")}.md`;
   const more = extra ? Object.entries(extra).filter(([k, v]) => k !== "read" && v).map(([k, v]) => `${k}: ${v}\n`).join("") : "";
@@ -455,7 +511,9 @@ const testGlobs = () => (Array.isArray(B.tests) && B.tests.length ? B.tests : TE
 function touchedTests(dir) { // test files that were on main (at the fork point) and that this desk changes, deletes or renames
   const base = git(dir, ["merge-base", MAIN, "HEAD"], { allowFail: true });
   if (!base) return [];
-  const raw = git(dir, ["diff", "--cached", "--name-status", "-M", base], { allowFail: true }) || "";
+  return testsIn(git(dir, ["diff", "--cached", "--name-status", "-M", base], { allowFail: true }) || "");
+}
+function testsIn(raw) { // name-status lines → the protected test files changed, deleted or renamed
   const hit = [];
   for (const l of lines(raw)) {
     const [st, a, b] = l.split("\t");
@@ -472,9 +530,11 @@ function ensureDesk(dir, name) {
   fs.mkdirSync(path.dirname(ex), { recursive: true });
   // write it only when a line is missing, and atomically (temp file + rename): every desk's  git add -A  reads this file,
   // and a half-written one would let them stage .classname and the MCP settings
-  const cur = fs.existsSync(ex) ? fs.readFileSync(ex, "utf8") : "";
-  const have = cur.split(/\r?\n/), missing = DESK_LOCAL.filter((rel) => !have.includes(rel));
-  if (missing.length) { const tmp = `${ex}.${process.pid}.tmp`; fs.writeFileSync(tmp, cur + (cur && !cur.endsWith("\n") ? "\n" : "") + missing.join("\n") + "\n"); fs.renameSync(tmp, ex); }
+  withFileLockSync(`${ex}.lock`, () => { // two desks made at once must not drop each other's lines
+    const cur = fs.existsSync(ex) ? fs.readFileSync(ex, "utf8") : "";
+    const have = cur.split(/\r?\n/), missing = DESK_LOCAL.filter((rel) => !have.includes(rel));
+    if (missing.length) writeAtomic(ex, cur + (cur && !cur.endsWith("\n") ? "\n" : "") + missing.join("\n") + "\n");
+  }, "Git's exclude file");
   fs.writeFileSync(path.join(dir, ".classname"), name + "\n");
   writeMcpConfigs(dir);
 }
@@ -487,7 +547,7 @@ async function prepare(dir) { // re-run setup only when setup_when files change
   let have = null; try { have = fs.readFileSync(markFile, "utf8"); } catch {}
   if (have === want) return { ok: true };
   out(`  setting up ${path.basename(dir)}: ${B.setup}`);
-  const r = await runShell(B.setup, dir);
+  const r = await runShell(B.setup, dir, {}, cmdTimeout());
   if (r.ok) { fs.mkdirSync(F.setup, { recursive: true }); fs.writeFileSync(markFile, want); }
   return r;
 }
@@ -510,8 +570,8 @@ function tryTakeGlue() { // ALWAYS called inside withLock
     let age = Infinity;
     try { age = Date.now() - fs.statSync(path.join(F.glue, "tick")).mtimeMs; } catch { try { age = Date.now() - fs.statSync(F.glue).mtimeMs; } catch {} }
     if (age < STALE_MS) return false;
-    fs.rmSync(F.glue, { recursive: true, force: true });
-    fs.mkdirSync(F.glue);
+    breakStaleLock(F.glue, STALE_MS);
+    try { fs.mkdirSync(F.glue); } catch { return false; }
     log("glue", "STICK_TAKEN_FROM_SILENT_HOLDER");
   }
   glueToken = `${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
@@ -618,11 +678,13 @@ async function land(c) {
     const files = lines(git(GLUE_DIR, ["diff", "--name-only", m, "HEAD"]));
     const bad = files.filter((f) => !allowed(f, def.role));
     if (bad.length) return withLock((st) => giveBack(st, id, "glue", `These files are outside badge "${def.role}":\n${bad.join("\n")}`));
+    const tt = def.edit_tests ? [] : testsIn(git(GLUE_DIR, ["diff", "--name-status", "-M", m, "HEAD"], { allowFail: true }) || "");
+    if (tt.length) return withLock((st) => giveBack(st, id, "glue", `Tests that are already on ${MAIN} were changed or deleted:\n${tt.map((t) => `${t.file} (${t.how})`).join("\n")}\nPut them back as they are on ${MAIN}; add new test files instead. If the card really must change them, ask ${B.lead ? "the lead" : "the teacher"} for "edit_tests": true.`));
     const prep = await prepare(GLUE_DIR);
     if (!prep.ok) return withLock((st) => giveBack(st, id, "glue", `setup failed:\n${prep.tail}`));
     if (B.test) {
       out(`  testing the merged result: ${B.test}`);
-      const r = await runShell(B.test, GLUE_DIR, { PORT: "4999", CLASS_DESK: "glue" });
+      const r = await runShell(B.test, GLUE_DIR, { PORT: "4999", CLASS_DESK: "glue" }, cmdTimeout());
       if (!r.ok) return withLock((st) => giveBack(st, id, "glue", `Tests failed after merging your card with the latest main:\n${r.tail}`, "tests"));
     }
     if (def.gold && !c.approved) {
@@ -922,9 +984,12 @@ async function applyBoard(who, lead, cur, n, file) { // the one way the board ch
     if (lead) { const v = planViolations(cur.json, n, st); if (v.length) die(`The lead may not make these changes (nothing changed):\n  ${v.join("\n  ")}\nIf they are needed, ask the teacher:  mail teacher "..."`); }
     const s = planSummary(cur.json, n), what = summaryText(s), newText = JSON.stringify(n, null, 2) + "\n";
     if (!what && JSON.stringify(n) === JSON.stringify(cur.json)) return out("Your plan is the same as the board: nothing to apply.");
-    fs.mkdirSync(F.plans, { recursive: true });
-    fs.writeFileSync(path.join(F.plans, `${now().replace(/[:.]/g, "-")}-${who}.json`), cur.text); // the board before this plan, kept to undo by hand
-    writeAtomic(path.join(ROOT, "board.json"), newText);
+    withFileLockSync(F.boardLock, () => { // board.json changes one writer at a time (CLI, MCP, the Teacher's Desk)
+      if (hash16(fs.readFileSync(path.join(ROOT, "board.json"), "utf8")) !== cur.hash) die("The board changed while you were applying this (someone else saved it). Nothing changed: run the command again.");
+      fs.mkdirSync(F.plans, { recursive: true });
+      fs.writeFileSync(path.join(F.plans, `${now().replace(/[:.]/g, "-")}-${who}.json`), cur.text); // the board before this plan, kept to undo by hand
+      writeAtomic(path.join(ROOT, "board.json"), newText);
+    });
     if (lead && file) { writeLead({ ...(readLead() || {}), planBase: hash16(newText) }); fs.writeFileSync(file, newText); }
     const why = await commitBoard(who, `plan: ${short(what || "board settings", 60)} (by ${who})`);
     log(who, "PLAN", { ...s, committed: !why });
@@ -1559,6 +1624,7 @@ async function a2aSend(client, target, params, v) { // SendMessage / SendStreami
   if (m.contextId !== undefined && (typeof m.contextId !== "string" || !/^[\w.:-]{1,100}$/.test(m.contextId))) throw badParams("message.contextId", "Use letters, digits and . _ : - (at most 100).");
   const msg = { ...m, role: "ROLE_USER", metadata: { ...(m.metadata || {}), from: client } };
   if (!m.taskId) return inbound(client, target, msg, text);
+  if (!/^[a-z]-[0-9a-f]{10}$/.test(String(m.taskId))) throw notFound(m.taskId); // a task id is never a path
   const t0 = readJ(taskFile(String(m.taskId)));
   if (!t0 || t0.from !== client || (target === "class" ? t0.kind !== "request" : t0.to !== target || t0.kind !== "message")) throw notFound(m.taskId);
   if (m.contextId && m.contextId !== t0.contextId) throw badParams("message.contextId", "It does not match the task's contextId.");
@@ -1576,13 +1642,14 @@ const a2aSettled = (t) => TERMINAL.includes(t.status.state) || INTERRUPTED.inclu
 async function a2aStream(req, res, rpcId, get, v) { // Server-Sent Events: the task, then its changes, until it ends or needs input
   res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", Connection: "keep-alive", "X-Accel-Buffering": "no" });
   let closed = false; res.on("close", () => { closed = true; });
-  const send = (result) => { if (!closed) res.write(`data: ${JSON.stringify({ jsonrpc: "2.0", id: rpcId, result })}\n\n`); };
+  const write = (text) => { if (closed || res.destroyed || res.writableEnded) { closed = true; return; } try { res.write(text); } catch { closed = true; } };
+  const send = (result) => write(`data: ${JSON.stringify({ jsonrpc: "2.0", id: rpcId, result })}\n\n`);
   let t = get(); send(v === "1.0" ? { task: t } : v03.task(t));
   const sig = (x) => `${x.status.state}|${JSON.stringify(x.status.message?.parts || [])}`;
   let key = sig(t), arts = (t.artifacts || []).map((a) => a.artifactId), ping = Date.now();
   while (!closed && !a2aSettled(t)) {
     await sleep(1000);
-    if (Date.now() - ping > 15000) { res.write(": keep-alive\n\n"); ping = Date.now(); }
+    if (Date.now() - ping > 15000) { write(": keep-alive\n\n"); ping = Date.now(); }
     let n; try { n = get(); } catch { break; }
     for (const a of (n.artifacts || []).filter((x) => !arts.includes(x.artifactId))) {
       arts.push(a.artifactId);
@@ -1887,15 +1954,17 @@ async function mcpServer() {
     "gold-wait": `⭐ The tests pass. Card ${id} is a gold card, so it waits for the teacher's approval (you'll get mail). Call take with wait_seconds 1800 for another card meanwhile.`,
     "folder-wait": `The tests pass. Card ${id} waits for the teacher's folder (${c.wait || "unsaved changes"}). Nothing for you to do: call take for your next card.`,
   }[c.status] || `Card ${id}: ${c.status}`);
-  async function waitWhile(ctl, cond, until, what) { // poll the state; stop early when cancelled; tell the client we are alive
-    const start = Date.now(); let lastProgress = start;
-    while (cond() && Date.now() < until && !ctl.cancelled) {
+  async function waitWhile(ctl, cond, until, what, everyMinute = null) { // poll the state; stop early when cancelled; tell the client we are alive
+    const start = Date.now(); let lastProgress = start, lastMinute = 0;
+    while (Date.now() < until && !ctl.cancelled) {
+      if (everyMinute && Date.now() - lastMinute > 60000) { lastMinute = Date.now(); try { await everyMinute(); } catch {} }
+      if (!cond()) break;
       if (ctl.progressToken !== undefined && Date.now() - lastProgress >= 15000) {
         lastProgress = Date.now();
         send({ jsonrpc: "2.0", method: "notifications/progress", params: { progressToken: ctl.progressToken, progress: Math.round((Date.now() - start) / 1000), message: what } });
       }
       await sleep(Math.min(1000, Math.max(50, until - Date.now())));
-      try { reloadBoard(); } catch {}
+      await serial(async () => { try { reloadBoard(); } catch {} }); // never swap the board under another tool call
     }
   }
 
@@ -1935,7 +2004,7 @@ async function mcpServer() {
       const waits = isLead(ident.name) && waitS > 0 && !leadHasNews(ident.name);
       if (waits) {
         beat({ waiting: true, waitingSince: now() });
-        await waitWhile(ctl, () => !leadHasNews(ident.name), until, "waiting for news");
+        await waitWhile(ctl, () => !leadHasNews(ident.name), until, "waiting for news", checkHeld); // the MCP lead hears about held cards too
         beat({ waiting: false });
         if (ctl.cancelled) return { text: "Cancelled.", error: true };
       }

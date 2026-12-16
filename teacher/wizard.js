@@ -33,7 +33,7 @@ const nav = (app, { back = true, next = "Next", onNext, nextDisabled = false } =
 
 // ------------------------------------------------------------------ 1. folder
 function folderStep(app) {
-  const input = h("input", { class: "input mono", value: W.path, placeholder: app.S?.win ? "G:\\01_Projects\\my-app" : "/home/me/my-app", spellcheck: false, "data-autofocus": true, "aria-label": "Project folder" });
+  const input = h("input", { class: "input mono", value: W.path, placeholder: app.S?.win ? "C:\\Projects\\my-app" : "/home/me/my-app", spellcheck: false, "data-autofocus": true, "aria-label": "Project folder" });
   const inspect = async () => {
     const p = input.value.trim();
     if (!p) { input.focus(); return; }

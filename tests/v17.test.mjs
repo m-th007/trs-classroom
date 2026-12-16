@@ -362,6 +362,8 @@ test("1.7.1: a card held 12+ minutes wakes the lead once, saying the desk has un
 test("1.7.1: a glued card appears once in the history (the merge says glue)", () => {
   const dir = project({ roles: ROLES, agents: { a: {} }, cards: [{ id: "1", role: "core", do: "core" }] });
   A(dir, "a", "take"); write(desk(dir, "a"), "src/core.js", "1\n"); A(dir, "a", "done", "the core");
-  const log = sh(dir, "git", ["log", "--format=%s", "-2"]).trim().split("\n");
-  assert.deepEqual(log, ["glue: card 1 into main (by a)", "card 1: the core"]);
+  const log = sh(dir, "git", ["log", "--format=%s"]).trim().split("\n"); // commits made in the same second have no fixed order
+  assert.equal(log[0], "glue: card 1 into main (by a)");
+  assert.equal(log.filter((l) => l === "card 1: the core").length, 1);
+  assert.equal(log.filter((l) => /card 1/.test(l)).length, 2, "one card commit and one glue merge, with different subjects");
 });

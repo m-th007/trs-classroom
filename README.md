@@ -39,6 +39,16 @@ Open each agent in its desk and tell it: *"You are claude in this classroom. Rea
 
 With a `lead`, that agent plans the cards itself (`plan add / edit / cancel`) and watches the class. Without one, you write the cards.
 
+## What's new in 1.7.2
+
+Fixes from two code reviews, each one checked in the code and covered by a test (32 scenario tests in total):
+- **The class state is never wiped.** Before, any failed read gave an empty state that was then written over the real one. Writes retry on Windows and never fall back to a copy.
+- **Locks:** a stale lock can no longer be broken while it is being taken again. Board writes from the CLI, MCP and the Teacher's Desk share one lock, so no change is lost.
+- **Timeouts:** every git call has one. Test and setup commands have the board's `"timeout"` (minutes, 30 by default), and the whole process tree is stopped when it runs out.
+- **Globs:** `**/test/**` no longer matches `src/contest/`. The glue re-checks protected tests itself.
+- **Inputs:** mail goes only to mailbox names; `--` ends the options (the Teacher's Desk uses it for your text); agent names and A2A task ids are validated; the token is compared in constant time.
+- **The Teacher's Desk catches up with 1.7:** parked cards, the new events, and the `tests`, `edit_tests` and `timeout` fields.
+
 ## What's new in 1.7.1
 
 From a 20-agent run (a lead and 19 Haiku workers built a 29-function library: 28/28 cards, 0 conflicts):

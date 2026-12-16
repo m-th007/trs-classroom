@@ -144,7 +144,11 @@ export function globRe(g, win = false) {
   let src = "";
   for (let i = 0; i < g.length; i++) {
     const c = g[i];
-    if (c === "*" && g[i + 1] === "*") { src += ".*"; i++; if (g[i + 1] === "/") i++; }
+    if (c === "*" && g[i + 1] === "*") {
+      i++;
+      if (g[i + 1] === "/") { src += "(?:.*/)?"; i++; } // "**/" = any folders, or none (whole folder names only)
+      else src += ".*";
+    }
     else if (c === "*") src += "[^/]*";
     else if (c === "?") src += "[^/]";
     else src += c.replace(/[.+^${}()|[\]\\]/g, "\\$&");

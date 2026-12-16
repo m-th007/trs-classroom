@@ -530,6 +530,7 @@ body:has(.savebar.show) .toasts { bottom: 92px; }
 .ph-tray { background: var(--ph-tray); }
 .ph-you { background: var(--ph-you); }
 .ph-back { background: var(--ph-back); }
+.ph-lead { background: var(--ph-lead, #7350D8); }
 .tl { --label: 230px; overflow-x: auto; }
 .tl > * { min-width: 640px; }
 .tl-head { display: grid; grid-template-columns: var(--label) minmax(0, 1fr); align-items: end; }

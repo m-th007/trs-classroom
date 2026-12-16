@@ -90,6 +90,7 @@ function summarizeJob(job) {
     let id = current, line = null;
     if ((m = /^✓ card (\S+) glued/.exec(l))) { id = m[1]; line = `Card ${id} is glued into main.`; }
     else if ((m = /^↩ card (\S+) returned to ([^:]+):/.exec(l))) { id = m[1]; line = `Card ${id} went back to ${m[2]}.`; back = true; }
+    else if ((m = /^⇢ card (\S+) failed its tests (\d+)× — parked for the lead/.exec(l))) { id = m[1]; line = `Card ${id} failed its tests ${m[2]} times: it is parked for the lead to clarify or split.`; back = true; }
     else if (l.startsWith("⭐") && id) line = `Card ${id} passed its tests and waits for your approval.`;
     else if (/^waits for your folder/.test(l) && id) line = `Card ${id} still waits for your folder.`;
     else if (/^waits: your project folder must be on branch/.test(l) && id) line = `Card ${id} waits: your folder is not on the main branch.`;
@@ -235,7 +236,7 @@ function projectDialog() {
 }
 
 // leave the project like signing out; at the end of a project, also remove the desks next to it
-const HELD = ["doing", "returned", "tray", "gold-wait", "folder-wait"];
+const HELD = ["doing", "returned", "tray", "gold-wait", "folder-wait", "lead-wait"]; // finish refuses while any of these exists
 function leaveDialog() {
   const S = app.S;
   if (!S?.ok) return;

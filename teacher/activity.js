@@ -65,7 +65,7 @@ function timeline(app) {
         h("option", { value: "" }, "All cards"), cards.map((c) => h("option", { value: c, selected: f.card === c }, `Card ${c}`)))),
     h("div", { class: "kind-toggles" }, KINDS.map((k) => h("label", { class: "toggle" },
       h("input", { type: "checkbox", checked: !!f.kinds[k.id], "data-key": `f-${k.id}`, onchange: (e) => { f.kinds[k.id] = e.target.checked; update(app); } }), k.label))));
-  const NEWS = ["stuck", "idle", "stage", "all-done"]; // refused, requests and cancels are in the log already
+  const NEWS = ["stuck", "idle", "stage", "all-done", "held", "tests"]; // refused, requests and cancels are in the log already
   const merged = [...S.log, ...(S.news || []).filter((n) => NEWS.includes(n.kind)).map((n) => ({ ...n, who: n.agent || n.from || "class", event: `NEWS_${n.kind.toUpperCase().replace("-", "_")}` }))]
     .sort((a, b) => String(a.ts).localeCompare(String(b.ts)));
   const evs = merged.filter((e) => (!f.who || e.who === f.who) && (!f.card || e.card === f.card) && f.kinds[EVENT_KIND[e.event] || "work"] !== false).slice().reverse();

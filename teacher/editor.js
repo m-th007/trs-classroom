@@ -16,6 +16,7 @@ export function mount(root, app, sub) {
   V.problems = h("div", { class: "problems", "aria-live": "polite" });
   V.tabs = h("nav", { class: "tabs page-tabs", "aria-label": "Parts of the board" });
   V.panel = h("div", { class: "editor-panel" });
+  watchGrow(V.panel);
   V.savebar = h("div", { class: "savebar", role: "region", "aria-label": "Save" });
   root.append(
     h("div", { class: "page-head" }, h("h1", {}, "Editor"), h("div", { class: "page-summary" }, h("p", {}, "Changes are checked as you type. Saving writes board.json in your project folder and commits it."))),
@@ -23,7 +24,7 @@ export function mount(root, app, sub) {
   route(app, sub);
   check(app);
 }
-export function unmount() { V = null; }
+export function unmount() { watchGrow(null); V = null; }
 export function route(app, sub) {
   if (!V) return;
   V.tab = TABS.some(([id]) => id === sub) ? sub : "cards";
@@ -197,7 +198,16 @@ function settingsPanel(app) {
     text("setup", "Setup command", "Installs what the tests need. Runs in each desk and in the glue folder, and again only when one of the files below changes.", { mono: true, placeholder: "npm ci" }),
     h("div", { class: "field", "data-at": "setup_when" },
       h("span", { class: "field-label" }, "Run setup again when these files change"),
-      stringList(app, d.setup_when || [], (v) => { if (v.length) d.setup_when = v; else delete d.setup_when; }, { placeholder: "package-lock.json", addLabel: "Add a file", at: "setup_when" })));
+      stringList(app, d.setup_when || [], (v) => { if (v.length) d.setup_when = v; else delete d.setup_when; }, { placeholder: "package-lock.json", addLabel: "Add a file", at: "setup_when" })),
+    h("label", { class: "field" },
+      h("span", { class: "field-label" }, "Time limit for the test and setup (minutes)"),
+      h("input", { class: "input small mono", type: "number", min: "1", step: "1", value: d.timeout ?? "", placeholder: "30", "data-at": "timeout", "data-key": "set-timeout", style: { width: "6em" },
+        onchange: (e) => { const v = e.target.value.trim(); if (v === "") delete d.timeout; else d.timeout = Number(v); changed(app); } }),
+      h("span", { class: "hint" }, "A run that takes longer is stopped (with what it started), so one hanging test cannot stop the whole class.")),
+    h("div", { class: "field", "data-at": "tests" },
+      h("span", { class: "field-label" }, "Which files are tests (protected once they are on main)"),
+      stringList(app, d.tests || [], (v) => { if (v.length) d.tests = v; else delete d.tests; }, { placeholder: "tests/**", addLabel: "Add a pattern", at: "tests" }),
+      h("span", { class: "hint" }, d.tests?.length ? "Cards may add tests, but not change or delete these once they are on main." : "Empty: the usual test files (*.test.*, *.spec.*, tests/**, …). Cards may add tests, but not change or delete tests already on main.")));
 }
 
 // a list of strings with remove buttons and an add field
@@ -317,6 +327,8 @@ function cardRow(app, c, i, redraw) {
             Object.keys(d.agents).filter((n) => n !== d.lead).map((n) => h("option", { value: n, selected: c.agent === n }, n)))) : null,
         h("label", { class: "toggle star-toggle", title: "A gold card waits for your approval after its tests pass" },
           h("input", { type: "checkbox", checked: !!c.gold, onchange: (e) => { if (e.target.checked) c.gold = true; else delete c.gold; changed(app); } }), icon("star", { size: 14, fill: true }), "Gold"),
+        h("label", { class: "toggle", title: "Let this card change or delete tests that are already on main (when the behaviour they test changes on purpose)" },
+          h("input", { type: "checkbox", checked: !!c.edit_tests, onchange: (e) => { if (e.target.checked) c.edit_tests = true; else delete c.edit_tests; changed(app); } }), "May change tests"),
         h("label", { class: "toggle" }, h("input", { type: "checkbox", checked: !!c.cancelled, onchange: (e) => { if (e.target.checked) c.cancelled = true; else delete c.cancelled; changed(app); redraw(); } }), "Cancelled"),
         h("span", { class: "crow-status", "data-status-for": String(c.id) }, statusChip(live)),
         h("button", { type: "button", class: "icon-btn small crow-del", "aria-label": `Remove card ${c.id}`, onclick: remove }, icon("trash", { size: 15 }))),
@@ -345,8 +357,13 @@ function focusCardRow(id) {
   row.querySelector("textarea")?.focus({ preventScroll: true });
 }
 function grow(t) { t.style.height = "auto"; t.style.height = `${Math.min(400, t.scrollHeight + 2)}px`; }
-new MutationObserver(() => document.querySelectorAll("textarea.autogrow:not([data-grown])").forEach((t) => { t.dataset.grown = "1"; requestAnimationFrame(() => grow(t)); }))
-  .observe(document.documentElement, { childList: true, subtree: true });
+let growWatch = null; // sizes new autogrow boxes; watches only the editor's panel, and only while it is shown
+function watchGrow(root) {
+  growWatch?.disconnect();
+  if (!root) return;
+  growWatch = new MutationObserver(() => root.querySelectorAll("textarea.autogrow:not([data-grown])").forEach((t) => { t.dataset.grown = "1"; requestAnimationFrame(() => grow(t)); }));
+  growWatch.observe(root, { childList: true, subtree: true });
+}
 
 // ---- badges and files
 async function loadFiles(app, force) {

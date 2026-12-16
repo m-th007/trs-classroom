@@ -15,7 +15,7 @@ import crypto from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-const APP_VERSION = "1.7.1";
+const APP_VERSION = "1.7.2";
 const PKG = path.dirname(fileURLToPath(import.meta.url));
 const UI_DIR = path.join(PKG, "teacher");
 const CONF_DIR = path.join(os.homedir(), ".trs-classroom");
@@ -52,7 +52,11 @@ function tailText(file, bytes) { // the end of a file that may be large
 function writeAtomic(file, text) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const t = `${file}.${process.pid}.${crypto.randomBytes(3).toString("hex")}.tmp`;
-  fs.writeFileSync(t, text); fs.renameSync(t, file);
+  fs.writeFileSync(t, text);
+  for (let i = 0; ; i++) { // Windows: the target may be held for a moment; retry, never a half-written copy
+    try { fs.renameSync(t, file); return; }
+    catch (e) { if (!["EBUSY", "EPERM", "EACCES", "EAGAIN"].includes(e.code) || i >= 12) { try { fs.rmSync(t, { force: true }); } catch {} throw e; } Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15 * (i + 1)); }
+  }
 }
 function run(cmd, args, { cwd, timeout = 120000, env, input } = {}) {
   return new Promise((resolve) => {
@@ -286,7 +290,7 @@ async function buildSnapshot() {
     const status = c.cancelled ? "cancelled" : s && !parkedOver ? s.status : waitingFor.length ? "sleeping" : "ready";
     const badgeWorn = status === "ready" && wearer[c.role] ? wearer[c.role] : null;
     return { index, id, role: c.role, do: c.do || "", gold: !!c.gold, cancelled: !!c.cancelled, stage: isStage(c.stage) ? c.stage : null, agent: typeof c.agent === "string" ? c.agent : null, task: c.task === undefined ? null : [].concat(c.task).map(String), after, ownAfter, waitingFor, status, badgeWorn,
-      holder: s?.holder || null, reason: s?.reason || null, wait: s?.wait || null, note: s?.note || null, sha: s?.sha || null, landed: s?.landed || null,
+      holder: parkedOver ? null : s?.holder || null, reason: parkedOver ? null : s?.reason || null, fails: s?.fails || 0, editTests: !!c.edit_tests, wait: s?.wait || null, note: s?.note || null, sha: s?.sha || null, landed: s?.landed || null,
       taken: s?.taken || null, handedIn: s?.handedIn || null, landedAt: s?.landedAt || null, approved: !!s?.approved, rev: s?.rev || 0,
       returns: log.filter((e) => e.card === id && e.event === "RETURNED").length, trayPos: state.tray.indexOf(id) };
   });
@@ -371,7 +375,10 @@ function signature() {
 }
 function broadcast(event, data) {
   const payload = `event: ${event}\ndata: ${typeof data === "string" ? data : JSON.stringify(data)}\n\n`;
-  for (const res of clients) { try { res.write(payload); } catch {} }
+  for (const res of clients) {
+    if (res.destroyed || res.writableEnded) { clients.delete(res); continue; }
+    try { res.write(payload); } catch { clients.delete(res); }
+  }
 }
 async function pushSnapshot() {
   if (building) { pending = true; return; }
@@ -422,18 +429,32 @@ function startJob(label, args, { glueLog = true, onDone } = {}) {
   return job;
 }
 const needProject = () => { if (!P) throw httpError(409, "Open a project first."); };
+const textArg = (t) => (cmpVersion(readVersion(path.join(P.root, "class.mjs")), "1.7.2") >= 0 ? ["--", t] : [t]); // user text after "--", so "--force" stays text (class.mjs 1.7.2+)
+const NAME_OK = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const needName = (n) => { if (!NAME_OK.test(String(n))) throw httpError(400, `"${String(n).slice(0, 40)}" is not an agent name (lowercase letters, digits, - and _).`); return String(n); };
 const needProtocol = (min = "1.4.0") => {
   const v = readVersion(path.join(P.root, "class.mjs"));
   if (cmpVersion(v, min) < 0) throw httpError(409, `This project's class.mjs is v${v || "?"}; this needs v${min}. Update the protocol files first (banner at the top).`);
 };
 function httpError(status, message, data) { return Object.assign(new Error(message), { status, data }); }
 
+async function withBoardLock(fn) { // the same lock as class.mjs (plan apply, plan add…): one writer of board.json at a time
+  const lock = path.join(P.dir, "board.lock"), until = Date.now() + 20000;
+  fs.mkdirSync(P.dir, { recursive: true });
+  for (;;) {
+    try { fs.mkdirSync(lock); break; } catch {}
+    try { if (Date.now() - fs.statSync(lock).mtimeMs > 30000) { const brk = `${lock}.break`; try { fs.mkdirSync(brk); try { if (Date.now() - fs.statSync(lock).mtimeMs > 30000) fs.rmSync(lock, { recursive: true, force: true }); } finally { fs.rmSync(brk, { recursive: true, force: true }); } } catch {} continue; } } catch {}
+    if (Date.now() > until) throw httpError(409, "The board is busy (the lead or a command is changing it). Try again in a moment.");
+    await sleep(20 + Math.random() * 60);
+  }
+  try { return await fn(); } finally { fs.rmSync(lock, { recursive: true, force: true }); }
+}
 async function saveBoard(board, { commit = true, message } = {}) {
   needProject();
   const text = JSON.stringify(board, null, 2) + "\n";
   const v = await validateText(text);
   if (!v.ok) return { ok: false, ...v };
-  writeAtomic(path.join(P.root, "board.json"), text);
+  await withBoardLock(async () => writeAtomic(path.join(P.root, "board.json"), text));
   let committed = false, commitError = null;
   if (commit) {
     const st = await git(P.root, ["status", "--porcelain", "--", "board.json"]);
@@ -573,7 +594,7 @@ async function listDirs(p) {
 }
 
 function sanitizeBadge(n) {
-  let s = String(n).toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^[-_]+|[-_]+$/g, "").replace(/-\d+$/, "");
+  let s = String(n).toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^[-_]+|[-_]+$/g, "").replace(/(?:-\d+)+$/, "");
   if (!s || !/^[a-z0-9]/.test(s)) s = "part-" + s;
   return ["teacher", "glue", "all"].includes(s) ? s + "s" : s;
 }
@@ -757,7 +778,7 @@ const routes = {
   "POST /api/no": async (b) => {
     needProject();
     if (!String(b.reason || "").trim()) throw httpError(400, "Say what must change, so the agent knows what to fix.");
-    const r = await runClass(["no", String(b.card), String(b.reason)]); kick();
+    const r = await runClass(["no", String(b.card), ...textArg(String(b.reason))]); kick();
     if (r.code) throw httpError(400, (r.stderr || r.stdout).trim().replace(/^class: /, ""));
     return { ok: true, output: r.stdout.trim() };
   },
@@ -772,7 +793,7 @@ const routes = {
     needProject();
     const to = String(b.to || "").trim(), text = String(b.text || "").trim();
     if (!to || !text) throw httpError(400, "Choose who gets the message and write it.");
-    const r = await runClass(["mail", to, text]); kick();
+    const r = await runClass(["mail", to, ...textArg(text)]); kick();
     if (r.code) throw httpError(400, (r.stderr || r.stdout).trim().replace(/^class: /, ""));
     return { ok: true, output: r.stdout.trim() };
   },
@@ -792,8 +813,8 @@ const routes = {
     if (!names.length) throw httpError(400, "Which agent?");
     return { job: startJob(`Set up the desk for ${names.join(", ")}`, ["desk", names.join(",")], { glueLog: false }) };
   },
-  "POST /api/verify": async (b) => verifyAgent(String(b.name)),
-  "GET /api/connect": async (_, url) => agentConfig(String(url.searchParams.get("name"))),
+  "POST /api/verify": async (b) => verifyAgent(needName(b.name)),
+  "GET /api/connect": async (_, url) => agentConfig(needName(url.searchParams.get("name"))),
   "GET /api/fs": async (_, url) => listDirs(url.searchParams.get("path") || ""),
   "POST /api/wizard/inspect": async (b) => inspectFolder(b.path),
   "POST /api/wizard/apply": async (b) => applyWizard(b),
@@ -857,14 +878,18 @@ const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, `http://127.0.0.1:${PORT}`);
     if (url.pathname.startsWith("/api/")) {
       const token = req.headers["x-token"] || url.searchParams.get("token");
-      if (token !== TOKEN) return sendJSON(res, 401, { error: "Reload the page: the app was restarted." });
+      const tb = Buffer.from(String(token || "")), kb = Buffer.from(TOKEN);
+      if (tb.length !== kb.length || !crypto.timingSafeEqual(tb, kb)) return sendJSON(res, 401, { error: "Reload the page: the app was restarted." });
       if (url.pathname === "/api/events") {
         res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-store", connection: "keep-alive", "x-accel-buffering": "no" });
         res.write("retry: 2000\n\n");
         clients.add(res); req.on("close", () => clients.delete(res));
         const snap = await buildSnapshot(); const s = JSON.stringify(snap); lastSent = s; lastBuild = Date.now();
-        res.write(`event: snapshot\ndata: ${s}\n\n`);
-        for (const j of [...jobs.values()].filter((j) => j.state === "running")) res.write(`event: job\ndata: ${JSON.stringify(j)}\n\n`);
+        if (res.destroyed || res.writableEnded) { clients.delete(res); return; } // the page closed while the snapshot was built
+        try {
+          res.write(`event: snapshot\ndata: ${s}\n\n`);
+          for (const j of [...jobs.values()].filter((j) => j.state === "running")) res.write(`event: job\ndata: ${JSON.stringify(j)}\n\n`);
+        } catch { clients.delete(res); }
         return;
       }
       const handler = routes[`${req.method} ${url.pathname}`];
@@ -874,7 +899,8 @@ const server = http.createServer(async (req, res) => {
       const result = await handler(body, url);
       return sendJSON(res, 200, result ?? { ok: true });
     }
-    let rel = decodeURIComponent(url.pathname);
+    let rel;
+    try { rel = decodeURIComponent(url.pathname); } catch { res.writeHead(400, { "content-type": "text/plain; charset=utf-8" }); return res.end("Bad address."); }
     if (rel === "/" || rel === "/index.html") {
       const html = fs.readFileSync(path.join(UI_DIR, "index.html"), "utf8").replace("%%TOKEN%%", TOKEN).replaceAll("%%VERSION%%", APP_VERSION);
       res.writeHead(200, { "content-type": TYPES[".html"], "cache-control": "no-store", "x-frame-options": "DENY", "content-security-policy": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; script-src 'self'" });
@@ -906,14 +932,16 @@ async function main() {
     const r = await openProject(start);
     if (!r.ok && POS[0]) process.stdout.write(`(${POS[0]} is not a classroom yet — you can set it up in the app.)\n`);
   }
+  let bound = false;
   for (let attempt = 0; attempt < 20; attempt++) {
     const ok = await new Promise((resolve) => {
       server.once("error", (e) => { if (e.code === "EADDRINUSE") resolve(false); else { process.stderr.write(String(e) + "\n"); process.exit(1); } });
       server.listen(PORT, "127.0.0.1", () => resolve(true));
     });
-    if (ok) break;
+    if (ok) { bound = true; break; }
     PORT++;
   }
+  if (!bound) { process.stderr.write(`\nThe Teacher's Desk could not start: ports ${PORT - 20}–${PORT - 1} are all in use. Close another copy of it, or start it with --port <number>.\n\n`); process.exit(1); }
   const url = `http://127.0.0.1:${PORT}/`;
   process.stdout.write(`\nTeacher's Desk v${APP_VERSION} is running: ${url}\n${P ? `Project: ${P.root}\n` : "No project open yet — choose one in the app.\n"}Keep this window open while you work. Press Ctrl+C to stop.\n\n`);
   if (!OPT["no-open"]) openBrowser(url);
