@@ -221,3 +221,18 @@ test("1.8.1: Teacher's Desk closes a board the lead left open", async () => {
     assert.equal(JSON.parse(fs.readFileSync(path.join(dir, "board.json"), "utf8")).closed, true);
   } finally { app.kill(); }
 });
+
+test("1.8.2: an MCP server whose project was deleted stops instead of creating the folders again", async () => {
+  const dir = project({ roles: ROLES, cards: CARDS });
+  T(dir, "desk", "1");
+  const p = spawn(process.execPath, [path.join(dir, "class.mjs"), "mcp", "--desk", deskOf(dir, 1)], { cwd: deskOf(dir, 1), env: { ...ENV(), CLASS_BEAT_SEC: "1" } });
+  const exited = new Promise((r) => p.on("exit", (code) => r(code)));
+  p.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "antigravity-client", version: "1" } } }) + "\n");
+  await new Promise((r) => setTimeout(r, 1500));
+  assert.ok(fs.existsSync(path.join(dir, ".git", "classroom", "agents", "desk-1.json")));
+  fs.rmSync(path.dirname(dir), { recursive: true, force: true }); // the teacher deletes everything
+  const code = await Promise.race([exited, new Promise((r) => setTimeout(() => r("still running"), 8000))]);
+  if (code === "still running") p.kill();
+  assert.equal(code, 0, "the server stopped by itself");
+  assert.ok(!fs.existsSync(dir), "the project folder did not come back");
+});

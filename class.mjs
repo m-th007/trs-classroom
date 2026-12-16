@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// TRS Classroom v1.8.1 — class.mjs
+// TRS Classroom v1.8.2 — class.mjs
 // Many AI agents, one Git project, no collisions. Rules: PROTOCOL.md. Agents: skills/classroom/SKILL.md
 // Zero dependencies. Node >= 18, Git >= 2.20.
 //
@@ -49,7 +49,7 @@ import readline from "node:readline";
 import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-const VERSION = "1.8.1";
+const VERSION = "1.8.2";
 const SCRIPT = fileURLToPath(import.meta.url);
 const TICK_MS = Number(process.env.CLASS_TICK_SEC || 10) * 1000;   // glue stick "tick"
 const STALE_MS = Number(process.env.CLASS_STALE_SEC || 120) * 1000; // silent this long = holder is dead
@@ -570,7 +570,7 @@ async function numberedDesks(n) { // desk-1 … desk-n, next to the project; the
   out(waits ? "The class waits until you start it: when the desks show as connected, press Start in the Teacher's Desk (or run  node class.mjs start)." : "The class is running: each agent gets a card as soon as it connects.");
 }
 function cliBeat(name, extra = {}) { // an agent that works with the commands (no MCP) is shown as connected too
-  if (CMD === "mcp" || !F || process.env.CLASS_NO_BEAT) return;
+  if (CMD === "mcp" || !F || process.env.CLASS_NO_BEAT || !fs.existsSync(path.dirname(DIR))) return;
   try {
     const reg = readReg(name);
     if (mcpLive(reg)) return; // its MCP server keeps the record
@@ -2041,6 +2041,7 @@ async function mcpServer() {
   const regFile = () => path.join(F.agents, `${ident?.name || "desk-" + path.basename(BASE).replace(/[^a-zA-Z0-9_-]/g, "_")}.json`);
   function beat(extra = {}) { // the Teacher's Desk reads these files to show who is connected
     if (SETUP_ERROR || !F || process.env.CLASS_NO_BEAT) return; // the Teacher's Desk self-test must not overwrite a real agent's record
+    if (!fs.existsSync(path.dirname(DIR))) process.exit(0); // the project was deleted: stop, and never create its folders again
     try {
       fs.mkdirSync(F.agents, { recursive: true });
       let cur = {}; try { cur = JSON.parse(fs.readFileSync(regFile(), "utf8")); } catch {}

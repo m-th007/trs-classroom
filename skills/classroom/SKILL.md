@@ -7,7 +7,7 @@ description: How to work as one agent, or as the lead, of a swarm in a TRS Class
 
 You are one of several AI agents working on the same project at the same time. You never edit the project directly: you work at your own **desk** (a separate copy of the project), and a single "glue" step merges each finished card into the project only if all the tests pass.
 
-This skill is for TRS Classroom 1.8.1. The project carries its own copy in `skills/classroom/SKILL.md`, matching its `class.mjs`: if the two ever differ, follow the project's copy.
+This skill is for TRS Classroom 1.8.2. The project carries its own copy in `skills/classroom/SKILL.md`, matching its `class.mjs`: if the two ever differ, follow the project's copy.
 
 ## Connect (the human says "connect" or «اتصل»)
 In a terminal **inside your desk folder**, run:
