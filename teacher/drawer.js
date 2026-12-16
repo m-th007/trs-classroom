@@ -86,6 +86,9 @@ function actions(app, c) {
         } }, "Send back")));
     box.append(
       h("p", {}, "The tests pass on the latest main. Look at the changes below, then decide."),
+      h("div", { class: c.try ? "note glue" : "note gold" }, icon(c.try ? "eye" : "alert", { size: 16 }), h("p", {}, c.try
+        ? [h("strong", {}, "Try it yourself first: "), c.try]
+        : [h("strong", {}, "Try it the way a person will use it before you approve "), "(open the page, run the app…): passing tests do not show that. Next time give gold cards a \"How you try it\" line in the editor."])),
       h("div", { class: "row-actions" },
         h("button", { type: "button", class: "btn primary", onclick: async (e) => { e.currentTarget.disabled = true; await app.run(POST("/api/ok", { card: c.id })); } }, icon("check", { size: 16 }), "Approve and glue"),
         h("button", { type: "button", class: "btn ghost", onclick: () => { D.sendBack = true; sendRow.hidden = false; reason.focus(); } }, icon("back", { size: 16 }), "Send back")),

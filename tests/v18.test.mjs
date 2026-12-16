@@ -146,7 +146,7 @@ test("Teacher's Desk: the gate, a connected command-line agent, Start, and Add a
   const app = spawn(process.execPath, [path.join(dir, "teacher.mjs"), dir, "--port", String(port), "--no-open"], { cwd: dir, env: ENV(), stdio: ["ignore", "pipe", "pipe"] });
   try {
     let page = null;
-    for (let i = 0; i < 80 && !page; i++) { await new Promise((r) => setTimeout(r, 150)); try { const g = await req(port, "GET", "/"); if (g.status === 200) page = g.text; } catch {} }
+    for (let i = 0; i < 200 && !page; i++) { await new Promise((r) => setTimeout(r, 150)); try { const g = await req(port, "GET", "/"); if (g.status === 200) page = g.text; } catch {} }
     assert.ok(page, "the app started");
     const token = /[0-9a-f]{36}/.exec(page)[0];
     let S = JSON.parse((await req(port, "GET", "/api/snapshot", { token })).text);
@@ -164,5 +164,60 @@ test("Teacher's Desk: the gate, a connected command-line agent, Start, and Add a
     for (let i = 0; i < 60 && !fs.existsSync(path.join(deskOf(dir, 3), ".classname")); i++) await new Promise((r) => setTimeout(r, 200));
     assert.ok(fs.existsSync(path.join(deskOf(dir, 3), ".classname")), "desk-3 was made");
     assert.equal((await req(port, "POST", "/api/desks", { token, body: { count: 0 } })).status, 400);
+  } finally { app.kill(); }
+});
+
+// ---------------------------------------------------------------- 1.8.1
+test("1.8.1: a gold card without \"try\" warns; plan edit --try sets it; the lead's gold news quotes it", () => {
+  const dir = project({ roles: ROLES, lead: "desk-1", cards: [{ id: "1", role: "a", do: "x", gold: true }] });
+  const v = T(dir, "validate");
+  assert.match(v.out, /no "try"/);
+  T(dir, "desk", "2", "--now");
+  assert.match(D(dir, 1, "whoami").out, /START NOW: run\s+lead/);
+  D(dir, 1, "lead"); // the lead starts
+  const e = D(dir, 1, "plan", "edit", "1", "--try", "double-click web/index.html");
+  assert.equal(e.code, 0, e.out);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dir, "board.json"), "utf8")).cards[0].try, "double-click web/index.html");
+  assert.doesNotMatch(T(dir, "validate").out, /no "try"/);
+  D(dir, 2, "take"); fs.mkdirSync(path.join(deskOf(dir, 2), "src", "a"), { recursive: true }); fs.writeFileSync(path.join(deskOf(dir, 2), "src", "a", "x.js"), "1\n");
+  assert.equal(D(dir, 2, "done", "x").code, 0);
+  for (let i = 0; i < 40 && state(dir).cards["1"]?.status !== "gold-wait"; i++) execFileSync(process.execPath, ["-e", "setTimeout(()=>{},250)"]);
+  assert.equal(state(dir).cards["1"].status, "gold-wait");
+  assert.match(D(dir, 1, "lead").out, /try it like this: double-click web\/index\.html/);
+  assert.notEqual(cls(dir, ["validate", "--file", path.join(dir, "nope.json")]).code, undefined);
+});
+
+function mcp(cwd, deskDir, clientName) { // a tiny MCP client
+  const p = spawn(process.execPath, [path.join(cwd, "class.mjs"), "mcp", "--desk", deskDir], { cwd: deskDir, env: { ...ENV(), CLASS_AGY_WAIT_SEC: "2" } });
+  let buf = "", id = 0; const waiting = new Map();
+  p.stdout.on("data", (d) => { buf += d; let i; while ((i = buf.indexOf("\n")) >= 0) { const line = buf.slice(0, i); buf = buf.slice(i + 1); try { const m = JSON.parse(line); if (waiting.has(m.id)) { waiting.get(m.id)(m); waiting.delete(m.id); } } catch {} } });
+  const call = (method, params) => new Promise((r) => { const n = ++id; waiting.set(n, r); p.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: n, method, params }) + "\n"); });
+  return { call, close: () => p.kill(), init: () => call("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: clientName, version: "1" } }) };
+}
+test("1.8.1: Antigravity waits in short calls and is told to call again; others keep long waits", async () => {
+  const dir = project({ roles: ROLES, cards: CARDS });
+  T(dir, "desk", "1"); // gated: take waits
+  const agy = mcp(dir, deskOf(dir, 1), "antigravity-client");
+  try {
+    const init = await agy.init();
+    assert.match(init.result.instructions, /call it again at once/);
+    const t0 = Date.now();
+    const r = await agy.call("tools/call", { name: "take", arguments: { wait_seconds: 1800 } });
+    assert.ok(Date.now() - t0 < 15000, "Antigravity's wait was cut short on purpose");
+    assert.match(r.result.content[0].text, /Nothing arrived in 2 seconds\. Call take again now/);
+  } finally { agy.close(); }
+});
+
+test("1.8.1: Teacher's Desk closes a board the lead left open", async () => {
+  const dir = project({ roles: ROLES, lead: "desk-1", cards: [{ id: "1", role: "a", do: "x" }] }, { teacherApp: true });
+  const port = 49700 + Math.floor(Math.random() * 200);
+  const app = spawn(process.execPath, [path.join(dir, "teacher.mjs"), dir, "--port", String(port), "--no-open"], { cwd: dir, env: ENV(), stdio: ["ignore", "pipe", "pipe"] });
+  try {
+    let page = null;
+    for (let i = 0; i < 200 && !page; i++) { await new Promise((r) => setTimeout(r, 150)); try { const g = await req(port, "GET", "/"); if (g.status === 200) page = g.text; } catch {} }
+    const token = /[0-9a-f]{36}/.exec(page)[0];
+    const r = await req(port, "POST", "/api/board/close", { token, body: {} });
+    assert.equal(r.status, 200, r.text);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(dir, "board.json"), "utf8")).closed, true);
   } finally { app.kill(); }
 });

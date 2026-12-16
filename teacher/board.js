@@ -1,5 +1,5 @@
 // The Board page: what needs you, then the chalkboard with every card in its lane, and the ledge with the glue stick.
-import { h, icon, replace, POST, ago, dur, plural, shortSha, badgeColor, copy, reducedMotion } from "./lib.js";
+import { h, icon, replace, POST, toast, ago, dur, plural, shortSha, badgeColor, copy, reducedMotion } from "./lib.js";
 import { LANES, laneOf, statusLine, STATUS_WORDS, needsYou, folderAdvice, reasonSummary } from "./model.js";
 
 let V = null; // this page's elements and memory
@@ -36,6 +36,8 @@ function renderSummary(S) {
   replace(V.summary,
     h("p", {}, total ? `${done} of ${plural(total, "card")} glued into ${S.project.main}${S.lead ? ` · ${S.lead.name} leads${S.lead.closed ? ", the board is closed" : ""}` : ""}` : S.lead ? `The board has no cards yet: ${S.lead.name}, the lead, plans them once it is connected (Desks).` : "The board has no cards yet."),
     total ? h("div", { class: "meter", role: "img", "aria-label": `${pct} percent glued` }, h("span", { style: { width: `${pct}%` } })) : null,
+    total && done === total && S.lead && !S.lead.closed ? h("span", { class: "row-actions" }, h("span", { class: "muted" }, "Every card is glued, but the board is open, so the agents keep waiting for more."),
+      h("button", { type: "button", class: "btn primary small", onclick: async (e) => { e.currentTarget.disabled = true; const r = await POST("/api/board/close", {}).catch((err) => { toast(err.message, { kind: "error" }); return null; }); if (r) toast("The board is closed: the agents stop when nothing is left for them.", { kind: "ok" }); } }, icon("check", { size: 14 }), "Close the board")) : null,
     total && done === total && (!S.lead || S.lead.closed) ? h("button", { type: "button", class: "btn primary small finish-btn", onclick: () => window.__teacher?.leave?.() }, icon("check", { size: 14 }), "Project done: finish and leave") : null);
 }
 

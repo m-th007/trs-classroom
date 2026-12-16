@@ -30,6 +30,12 @@ node class.mjs start
 - **Step by step for the human (Arabic):** [`START.md`](START.md)
 - **For the agents:** [`skills/classroom/SKILL.md`](skills/classroom/SKILL.md)
 
+## What's new in 1.8.1
+
+- **Gold cards say how to try them:** `"try": "double-click web/index.html"`. The approval screen shows it, the lead checks it before advising, and a gold card without one gets a warning. (A Snake game passed 57 tests in 1.8 and did nothing when double-clicked.)
+- **Antigravity waits in short calls** (it drops long tool calls): every wait that ends tells the agent to call again.
+- **The lead starts at once** (`whoami`/`connect` say so), and the Teacher's Desk offers **Close the board** when every card is glued but the lead left it open.
+
 ## What's new in 1.8 — one word to connect
 
 - **Numbered desks:** `desk 3` (or the wizard's desk count) makes `desk-1 … desk-3`. Desks have no owner: any tool may sit at any desk, and the desk's name is the agent's name. No list of agents is needed.

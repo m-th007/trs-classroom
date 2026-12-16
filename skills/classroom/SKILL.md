@@ -7,7 +7,7 @@ description: How to work as one agent, or as the lead, of a swarm in a TRS Class
 
 You are one of several AI agents working on the same project at the same time. You never edit the project directly: you work at your own **desk** (a separate copy of the project), and a single "glue" step merges each finished card into the project only if all the tests pass.
 
-This skill is for TRS Classroom 1.8.0. The project carries its own copy in `skills/classroom/SKILL.md`, matching its `class.mjs`: if the two ever differ, follow the project's copy.
+This skill is for TRS Classroom 1.8.1. The project carries its own copy in `skills/classroom/SKILL.md`, matching its `class.mjs`: if the two ever differ, follow the project's copy.
 
 ## Connect (the human says "connect" or «اتصل»)
 In a terminal **inside your desk folder**, run:
@@ -18,6 +18,7 @@ Say which tool you are. It tells you your name (`desk-2`, say), your desk and po
 - If the class has not started, `take --wait 9` waits for free until the teacher presses **Start**, then gives you your first card. Don't poll yourself; when the wait ends with nothing, run it again.
 - If `connect` says your classroom tools are connected in this session, use them (`take` with `wait_seconds` 1800…); otherwise the commands do exactly the same. Never ask the human to set up MCP: the commands are enough.
 - In Claude Code, give `take --wait 9` a 600000 ms timeout.
+- **A wait that ends is not the end.** When `take` (or `lead`) returns with nothing, or your tool cancels it or it times out, call it again at once. Stop only when `take` says **no cards are left for you**. (Antigravity cuts long tool calls, so there the classroom tools wait in short calls: just call again.)
 
 ## Who you are
 - Numbered desks (`desk-1`, `desk-2`…) have no owner: whoever opens the desk and connects is its agent, and the desk's name is the agent's name.
@@ -124,7 +125,8 @@ The classroom speaks A2A, the open agent-to-agent protocol, so agents outside th
 | `not on the board's list of agents` | Your name is not on the teacher's list. Tell the teacher; do not pick another name. |
 
 ## If you are the lead
-`whoami` says **You are …, the LEAD**. You plan the board and keep the class moving; the other agents build the cards. You take no cards.
+`whoami` or `connect` says **You are …, the LEAD**. You plan the board and keep the class moving; the other agents build the cards. You take no cards.
+**Start at once:** run `lead` (the classroom tool `lead`, or `node class.mjs lead`). Until you do, nobody watches the class, and when the work is done nobody closes the board, so the agents keep waiting.
 
 **Your loop**
 ```
@@ -137,7 +139,7 @@ With the classroom tools: `lead` with `wait_seconds` 1800, `plan`, `card`, `mail
 **Planning: one card at a time (easiest), or the whole board through a checked draft**
 ```
 node class.mjs plan add --role <badge> --do "what to build and how to check it" [--stage 2] [--after 1,3] [--gold] [--agent name] [--id 7]
-node class.mjs plan edit <card> --do "clearer text" [--role b] [--stage n] [--agent name|none] [--edit-tests yes|no]
+node class.mjs plan edit <card> --do "clearer text" [--role b] [--stage n] [--agent name|none] [--edit-tests yes|no] [--try "how the teacher tries it"]
 node class.mjs plan cancel <card>
 node class.mjs plan close      (when everything is glued: agents stop)   ·   plan open
 
@@ -154,6 +156,8 @@ Every change is checked the same way and becomes a commit on main. Badge names a
 - Put the task first in `do`. Rules shared by every card belong in `goal` or in a doc in the project (for example `docs/ARCHITECTURE.md`), not repeated at the start of every card: agents read the start first.
 - Name exact shapes when two cards meet: field names, function signatures, which object a value comes in. Most guesses in a live run came from a missing shape.
 - Tests that use a fake DOM cannot see browser-only bugs. For a web app, end with a card that loads the real page in a browser (or ask the teacher to).
+- **Ask how a person will open the result, and build for that.** Every gold card gets a `"try"`: how the teacher will try it (`plan add … --gold --try "double-click web/index.html"`). A page opened by double-click (`file://`) cannot load ES modules (`type="module"`, `import`) or `fetch` local files: use classic `<script>` tags, or give the project a start command and put it in `try`. In TRS 1.8 a Snake game passed 57 tests, and the agent said it played it, yet it did nothing when double-clicked.
+- Before you advise the teacher to approve a gold card, check its `try` yourself the same way.
 - You may: add cards; change, cancel (`"cancelled": true`) or remove cards nobody has taken; add badges; change a badge nobody wears; add `shared` files; set `agents.<name>.badges`; write `goal` and `notes`; set `"closed": true`.
 - Shared files (types, settings, interfaces everyone uses) belong in the cards of stage 1 (the plan) or the last stage (assembly), never in two cards that run at the same time. `plan apply` warns when two badges of one stage can change the same files.
 - You may not: change `test`, `setup` or `tests` (which files are tests), add or remove agents, remove a gold star, change a card someone holds (except clarifying its `do`, or allowing `"edit_tests": true`), or approve gold cards. `plan apply` refuses those and says why; ask the teacher by mail if one is really needed.

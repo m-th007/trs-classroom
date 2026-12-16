@@ -15,7 +15,7 @@ import crypto from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-const APP_VERSION = "1.8.0";
+const APP_VERSION = "1.8.1";
 const TOOL_NAME = { "claude-code": "Claude Code", cursor: "Cursor", antigravity: "Antigravity", other: "another tool" };
 const PKG = path.dirname(fileURLToPath(import.meta.url));
 const UI_DIR = path.join(PKG, "teacher");
@@ -291,7 +291,7 @@ async function buildSnapshot() {
     const parkedOver = s?.status === "lead-wait" && JSON.stringify([c.do || "", c.role, c.agent || null, !!c.edit_tests]) !== s.snap; // the lead changed it: it starts again
     const status = c.cancelled ? "cancelled" : s && !parkedOver ? s.status : waitingFor.length ? "sleeping" : "ready";
     const badgeWorn = status === "ready" && wearer[c.role] ? wearer[c.role] : null;
-    return { index, id, role: c.role, do: c.do || "", gold: !!c.gold, cancelled: !!c.cancelled, stage: isStage(c.stage) ? c.stage : null, agent: typeof c.agent === "string" ? c.agent : null, task: c.task === undefined ? null : [].concat(c.task).map(String), after, ownAfter, waitingFor, status, badgeWorn,
+    return { index, id, role: c.role, do: c.do || "", try: typeof c.try === "string" ? c.try : "", gold: !!c.gold, cancelled: !!c.cancelled, stage: isStage(c.stage) ? c.stage : null, agent: typeof c.agent === "string" ? c.agent : null, task: c.task === undefined ? null : [].concat(c.task).map(String), after, ownAfter, waitingFor, status, badgeWorn,
       holder: parkedOver ? null : s?.holder || null, reason: parkedOver ? null : s?.reason || null, fails: s?.fails || 0, editTests: !!c.edit_tests, wait: s?.wait || null, note: s?.note || null, sha: s?.sha || null, landed: s?.landed || null,
       taken: s?.taken || null, handedIn: s?.handedIn || null, landedAt: s?.landedAt || null, approved: !!s?.approved, rev: s?.rev || 0,
       returns: log.filter((e) => e.card === id && e.event === "RETURNED").length, trayPos: state.tray.indexOf(id) };
@@ -829,6 +829,12 @@ const routes = {
     const n = Number(b.count);
     if (!Number.isInteger(n) || n < 1 || n > 50) throw httpError(400, "How many desks? 1 to 50.");
     return { job: startJob(`Make ${n} desks`, ["desk", String(n)], { glueLog: false }) };
+  },
+  "POST /api/board/close": async () => { // all glued, but the lead left the board open: the agents keep waiting until it is closed
+    needProject(); needProtocol("1.7.1");
+    const r = await runClass(["plan", "close"]); kick();
+    if (r.code) throw httpError(400, (r.stderr || r.stdout).replace(/^class: /, "").trim());
+    return { ok: true, output: r.stdout.trim() };
   },
   "POST /api/start": async () => {
     needProject(); needProtocol("1.8.0");

@@ -74,7 +74,7 @@ export function needsYou(S) {
   if (S.project?.branch && S.project.branch !== S.project.main) items.push({ kind: "branch", key: "branch", icon: "branch", tone: "gold",
     text: `Your project folder is on branch ${S.project.branch}. The glue only updates ${S.project.main}, so switch your folder back to ${S.project.main}.` });
   for (const c of S.cards.filter((x) => x.status === "gold-wait")) items.push({ kind: "gold", key: `gold:${c.id}`, card: c.id, icon: "star", tone: "gold",
-    text: `Card ${c.id} passed its tests and waits for your approval.`, sub: c.do });
+    text: `Card ${c.id} passed its tests and waits for your approval.${c.try ? ` Try it first: ${c.try}` : " Try it the way a person will use it before you approve: passing tests do not show that."}`, sub: c.do });
   for (const c of S.cards.filter((x) => x.status === "folder-wait")) items.push({ kind: "folder", key: `folder:${c.id}`, card: c.id, icon: "folder", tone: "gold",
     text: `Card ${c.id} is ready to glue, but waits for your folder.`, sub: folderAdvice(c, S) });
   const setupMail = S.mail.inbox.filter((m) => /Run this in your project folder/.test(m.text));
