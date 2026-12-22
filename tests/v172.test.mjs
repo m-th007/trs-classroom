@@ -63,11 +63,12 @@ test("a damaged state file stops the command and is never overwritten with an em
   A(dir, "a", "take");
   const before = fs.readFileSync(statePath(dir), "utf8");
   assert.match(before, /"doing"/);
-  fs.writeFileSync(statePath(dir), before.slice(0, 40)); // half a file
+  const copy = statePath(dir).replace("state.json", "state.good.json"), good = fs.readFileSync(copy, "utf8");
+  fs.writeFileSync(statePath(dir), before.slice(0, 40)); fs.writeFileSync(copy, "{"); // half a file, and since 1.9.1 its copy is damaged too
   const r = A(dir, "a", "status");
   assert.notEqual(r.code, 0); assert.match(r.out, /cannot be read/);
   assert.equal(fs.readFileSync(statePath(dir), "utf8"), before.slice(0, 40), "the file is left as it was, not replaced by an empty class");
-  fs.writeFileSync(statePath(dir), before);
+  fs.writeFileSync(statePath(dir), before); fs.writeFileSync(copy, good);
   assert.match(A(dir, "a", "status").out, /doing|working|Card 1/i);
 });
 

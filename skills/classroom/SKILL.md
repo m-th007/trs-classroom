@@ -7,7 +7,7 @@ description: How to work as one agent, or as the lead, of a swarm in a TRS Class
 
 You are one of several AI agents working on the same project at the same time. You never edit the project directly: you work at your own **desk** (a separate copy of the project), and a single "glue" step merges each finished card into the project only if all the tests pass.
 
-This skill is for TRS Classroom 1.9.0. The project carries its own copy in `skills/classroom/SKILL.md`, matching its `class.mjs`: if the two ever differ, follow the project's copy.
+This skill is for TRS Classroom 1.9.1. The project carries its own copy in `skills/classroom/SKILL.md`, matching its `class.mjs`: if the two ever differ, follow the project's copy.
 
 ## Connect (the human says "connect" or «اتصل»)
 In a terminal **inside your desk folder**, run:
@@ -102,6 +102,8 @@ The classroom speaks A2A, the open agent-to-agent protocol, so agents outside th
 
 ## Never
 - Never edit, commit, merge or push in the human's project folder or on the `main` branch. Only the glue step does that.
+- All desks share one Git store, so never use `git stash` (another agent may get your work), `git config`, `git push` or Git hooks. To put work aside, commit it on your card's branch.
+- Stop only programs that you started, by their process number. `pkill node` or `taskkill /IM node.exe` stops the other agents' tests too.
 - Never run the teacher's commands: `ok`, `no`, `give`, `desk`. (They refuse to run inside a desk anyway.)
 - Never change `board.json`, `.exams/` (only the lead and the teacher write exams), `class.mjs`, `teacher.mjs`, `AGENTS.md`, `CLAUDE.md`, `PROTOCOL.md`, `START.md`, this skill, `.mcp.json`, `.classname`, or anything in `.agents/`, `.cursor/` or `.claude/`.
 - Never work around a refusal: no editing through the shell, no renaming files, no editing another agent's desk. A refusal is an answer: follow what it says.
@@ -122,6 +124,7 @@ The classroom speaks A2A, the open agent-to-agent protocol, so agents outside th
 | `The exam of this card fails on the merged result` | The card does not yet do what its exam asks, whatever your tests say. Read "What happened": for a page it is the browser's own error, and there is a picture of the page you can open. `refresh`, fix, `exam`, then `done`. |
 | `Your card breaks something that already worked: the exam of card N` | `refresh`, then `exam N` in your desk, and make both exams pass. If that behaviour should change on purpose, mail the lead. |
 | `main itself fails its tests, so card … is not to blame` | Nothing for you to do: the card waits until main works again. `take` your next card. |
+| `something on this computer is in the way` | main passed these tests before, so nobody's card is to blame. If the message names a port and your server holds it, stop your server. The class tries again by itself: `take` your next card. |
 | `a person must look` | The machine could not decide, so the teacher looks. `take` your next card. |
 | `failed its tests 2 times, so it went to the lead` | The card is parked: the lead will clarify or split it. Your work stays on its branch. `take` your next card. |
 | `An earlier try of this card … failed its tests` | Someone tried before you and the lead changed the card since. Read the failure, look at the old branch it names, keep what is good. |

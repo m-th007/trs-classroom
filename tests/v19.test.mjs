@@ -136,7 +136,7 @@ test("a wrong exam: the card is parked after two failures, and repairing only th
   const t = D(dir, 2, "take").out; assert.match(t, /^Card 1 \[a\]/m); assert.match(t, /An earlier try[\s\S]*sum gave 4/);
   // 1.8 parked a card without knowing about exams: the same card must not start by itself after the update
   const old = project({ lead: "desk-1", roles: { a: ["src/a/**"] }, cards: [{ id: "1", role: "a", do: "sum" }] });
-  const s = state(old); s.cards["1"] = { status: "lead-wait", holder: "desk-2", rev: 2, fails: 2, reason: "x", snap: JSON.stringify(["sum", "a", null, false]) }; fs.writeFileSync(stateFile(old), JSON.stringify(s));
+  const s = state(old); s.cards["1"] = { status: "lead-wait", holder: "desk-2", rev: 2, fails: 2, reason: "x", snap: JSON.stringify(["sum", "a", null, false]) }; delete s.sum; fs.rmSync(stateFile(old).replace("state.json", "state.good.json")); fs.writeFileSync(stateFile(old), JSON.stringify(s));
   assert.match(D(old, 2, "take").out, /Nothing ready/); assert.equal(state(old).cards["1"].status, "lead-wait");
 });
 

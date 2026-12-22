@@ -12,10 +12,10 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import crypto from "node:crypto";
-import { execFile, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-const APP_VERSION = "1.9.0";
+const APP_VERSION = "1.9.1";
 const TOOL_NAME = { "claude-code": "Claude Code", cursor: "Cursor", antigravity: "Antigravity", other: "another tool" };
 const PKG = path.dirname(fileURLToPath(import.meta.url));
 const UI_DIR = path.join(PKG, "teacher");
@@ -67,7 +67,7 @@ function run(cmd, args, { cwd, timeout = 120000, env, input } = {}) {
     if (input != null) { child.stdin.end(input); }
   });
 }
-const git = (cwd, args, o = {}) => run("git", args, { cwd, ...o });
+const git = (cwd, args, o = {}) => run("git", ["-c", "core.quotepath=false", ...args], { cwd, ...o }); // file names as they are, also in Arabic
 async function gitOut(cwd, args) { const r = await git(cwd, args); if (r.code) throw new Error((r.stderr || r.stdout).trim()); return r.stdout; }
 function pidAlive(pid) { try { process.kill(pid, 0); return true; } catch (e) { return e.code === "EPERM"; } }
 function readVersion(file) { const m = /TRS Classroom v(\d+\.\d+(?:\.\d+)?)/.exec(readText(file)?.slice(0, 300) || ""); return m ? m[1] : null; }
@@ -127,7 +127,7 @@ async function openProject(input) {
 
 // ------------------------------------------------------------------ reading the classroom
 function readState(dir) {
-  const s = readJSON(path.join(dir, "state.json"), {}) || {};
+  const s = readJSON(path.join(dir, "state.json")) || readJSON(path.join(dir, "state.good.json"), {}) || {}; // a damaged book: its copy (class.mjs puts it back)
   return { cards: s.cards || {}, desks: s.desks || {}, seen: s.seen || {}, tray: s.tray || [], gate: !!s.gate, started: s.started || null };
 }
 function readLog(dir) {
@@ -415,6 +415,14 @@ setInterval(() => {
   if (sig !== lastSig || Date.now() - lastBuild > 5000) { if (sig !== lastSig) for (const k of [...cache.keys()]) if (k.startsWith("desk:") || k === "head" || k === "rootdirty") cache.delete(k); lastSig = sig; pushSnapshot(); }
 }, 900).unref();
 setInterval(() => broadcast("ping", { t: Date.now() }), 20000).unref();
+let waking = false;
+setInterval(() => { // the app looks after the glue too: one that died starts again, and a card that waited for your folder goes on when the way is free
+  if (!P || waking) return;
+  const st = readState(P.dir); if (!st.tray.some((x) => ["tray", "folder-wait"].includes(st.cards[x]?.status))) return;
+  try { if (Date.now() - fs.statSync(path.join(P.dir, "glue.lock", "tick")).mtimeMs < 120000) return; } catch {} // someone glues
+  if (cmpVersion(readVersion(path.join(P.root, "class.mjs")), "1.9.1") < 0) return;
+  waking = true; runClass(["_wake"], { timeout: 60000 }).finally(() => { waking = false; });
+}, 10000).unref();
 
 // ------------------------------------------------------------------ actions
 const jobs = new Map(); let jobN = 0;
@@ -505,16 +513,23 @@ async function cardDiff(id) {
   else if (st?.sha && st.status !== "doing") { base = (await gitOut(P.root, ["merge-base", main, st.sha])).trim(); head = st.sha; label = "handed in"; }
   else if (st?.holder) { cwd = deskDir(P.root, st.holder); live = true; label = "work in progress (live from the desk)"; }
   else return { files: [], label: "not started", empty: true };
-  let numstat, patch, untracked = [];
+  let numstat, patch, mbase = null, untracked = [];
   if (live) {
     if (!fs.existsSync(path.join(cwd, ".git"))) return { files: [], label: "the desk is missing", empty: true };
-    const mb = (await git(cwd, ["merge-base", main, "HEAD"])).stdout.trim() || main;
+    const mb = mbase = (await git(cwd, ["merge-base", main, "HEAD"])).stdout.trim() || main;
     numstat = (await git(cwd, ["diff", "--numstat", mb])).stdout;
     patch = (await git(cwd, ["diff", "--no-color", "--no-ext-diff", mb])).stdout;
     untracked = (await git(cwd, ["ls-files", "--others", "--exclude-standard"])).stdout.split("\n").filter(Boolean);
   } else {
     numstat = (await git(cwd, ["diff", "--numstat", base, head])).stdout;
     patch = (await git(cwd, ["diff", "--no-color", "--no-ext-diff", base, head])).stdout;
+  }
+  const hid = []; // a .gitattributes can hide plain text ("Binary files differ"): what the teacher approves must be readable
+  for (const f of (await git(cwd, ["diff", "--numstat", "--no-renames", base || mbase, ...(live ? [] : [head])])).stdout.split("\n").filter((l) => l.startsWith("-\t-\t")).map((l) => l.slice(4)))
+    try { const b = live ? fs.readFileSync(path.join(cwd, f)) : execFileSync("git", ["cat-file", "blob", `${head}:${f}`], { cwd, stdio: ["ignore", "pipe", "ignore"], maxBuffer: 5e6, windowsHide: true, timeout: 20000 }); if (!b.subarray(0, 8000).includes(0)) hid.push(f); } catch {}
+  if (hid.length) {
+    const text = (await git(cwd, ["diff", "--no-color", "--no-ext-diff", "--text", base || mbase, ...(live ? [] : [head]), "--", ...hid])).stdout;
+    patch = patch.split(/^(?=diff --git )/m).filter((c) => !(/^Binary files /m.test(c) && hid.some((f) => c.startsWith(`diff --git a/${f} b/${f}\n`)))).join("") + text;
   }
   const stats = {};
   for (const l of numstat.split("\n").filter(Boolean)) { const [a, d, ...p] = l.split("\t"); stats[p.join("\t").replace(/^.*=> /, "").replace(/[{}]/g, "")] = { add: a === "-" ? null : +a, del: d === "-" ? null : +d }; }

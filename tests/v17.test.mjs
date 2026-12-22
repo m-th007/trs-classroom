@@ -350,7 +350,7 @@ test("1.7.1: a card held 12+ minutes wakes the lead once, saying the desk has un
   const dir = project({ lead: "boss", roles: ROLES, agents: { boss: {}, a: {} }, cards: [{ id: "1", role: "core", do: "x" }] });
   A(dir, "boss", "lead"); A(dir, "a", "take"); write(desk(dir, "a"), "src/core.js", "done but not handed in\n");
   const sp = path.join(dir, ".git", "classroom", "state.json"), st = state(dir);
-  st.cards["1"].taken = new Date(Date.now() - 13 * 60000).toISOString(); fs.writeFileSync(sp, JSON.stringify(st));
+  st.cards["1"].taken = new Date(Date.now() - 13 * 60000).toISOString(); delete st.sum; fs.rmSync(sp.replace("state.json", "state.good.json")); fs.writeFileSync(sp, JSON.stringify(st)); // (a book without a seal and without a copy is believed: that is how it was before 1.9.1)
   const r = A(dir, "boss", "lead", "--wait", "0.05");
   assert.match(r.out, /card 1 has been with a for 13 min, and its desk has changes that were not handed in/, r.out);
   assert.match(r.out, /UTC/, "news times say their zone");

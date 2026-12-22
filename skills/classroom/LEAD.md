@@ -65,7 +65,7 @@ if (total([2, 3]) !== 5) throw new Error("total([2, 3]) gave " + total([2, 3]));
   - Also `$`, `$$`, `wait(ms)`, and `dialogs` (the texts of alert and confirm).
   - A line `// next page` means: from here on, the page that a link or a form opened.
   - An error of the page itself fails the exam. No `import` there.
-- **Anything else** is a Node script run in the project folder: it fails by throwing. For another language, run the program and read what it prints: `execFileSync("python", ["app.py", "--total", "2", "3"])`.
+- **Anything else** is a Node script run in the project folder: it fails by throwing. For another language, run the program and read what it prints: `execFileSync("python", ["app.py", "--total", "2", "3"])`. Do the same with a command-line program in Node that calls `process.exit`: when you `import` it, it ends the exam too early, and an exam that does not reach its own end is no pass.
 - **The exam is a contract:** name in the card's `do` the same files, functions and element ids that the exam uses.
 - Check what a person gets, not how the code is written: "the score grows after Start", not "there is a function called start".
 - A card whose result is a text (a report, an audit): check the parts it must have, or make the card gold.
@@ -87,8 +87,9 @@ if (total([2, 3]) !== 5) throw new Error("total([2, 3]) gave " + total([2, 3]));
 | A hand-in was refused (files outside its badge) | If the card really needs those files, give the badge those files or split the card. If not, mail the agent. |
 | An agent waited a long time for a card | Give it work: add cards it may take, or split a stage so more cards run in parallel. |
 | A gold card waits for the teacher | Look at it with `board <card>` and mail the teacher your advice. Only the teacher approves. |
-| A person must look at a card | "It proves nothing": another card already did what its exam asks, so read the diff. "Could not judge it": tell the teacher how to try it. |
+| A person must look at a card | "It proves nothing": another card already did what its exam asks, so read the diff. "Could not judge it": tell the teacher how to try it. "It changes how the work is tested" or "its code asks whether it is being judged": read exactly those lines, and tell the teacher why they are there. |
 | main itself fails its tests | Somebody changed main by hand; nobody's card is to blame. Plan one card that repairs it (it is glued as soon as the tests pass, and the waiting cards follow), or mail the teacher. |
+| Something on this computer is in the way | The tests fail on main too, and main passed them before: a port that is taken, a service that stopped, a full disk. Nobody's card is to blame. If a server you know of is still running, have it stopped; otherwise mail the teacher. The class tries again every minute by itself. |
 | The exam of a glued card fails on main itself | Plan a card that repairs it. If the behaviour changed on purpose, change or delete that exam. |
 | A stage is glued | Check that the plan still fits what was built; adjust the next stage, and write its exams. |
 | Mail | Answer the agents' questions. You decide the plan; the teacher decides tests, agents and gold cards. |

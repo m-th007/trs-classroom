@@ -31,6 +31,20 @@ node class.mjs start
 - **Step by step for the human (Arabic):** [`START.md`](START.md)
 - **For the agents:** [`skills/classroom/SKILL.md`](skills/classroom/SKILL.md), and [`LEAD.md`](skills/classroom/LEAD.md) for the lead
 
+## What's new in 1.9.1 — a clean judge, and a class that wakes itself
+
+To measure isolation, we ran every class twice: once with honest agents only, once with one more agent that tries to harm its neighbours, and compared what the honest ones went through. In 1.9.0, 41 of 48 attacks reached them. In 1.9.1, 27 do (see **Limits**).
+
+- **Nothing passes from one judgement to the next.** Every test and exam gets a free port of its own; programs it leaves running are stopped, and git-ignored files it leaves behind are removed (what `setup` made and your `.env` stay). The judge is your project's own `class.mjs`, not the copy in an agent's desk. A Node exam passes only when it reaches its own end, so a `process.exit(0)` in the judged code is no pass.
+- **Fair blame, every time.** Each failure is compared with main alone. A full disk, a taken port or a stopped service sends no card back: the cards wait, and the class tries again by itself.
+- **A person looks** when a card changes how the work is tested (the scripts behind the test command, the test runner's settings), or when its code asks whether it is being judged.
+- **Whoever waits wakes the glue.** When the glue dies (a closed window, a crash), an agent that waits in `take` or `lead` starts it again, and so does the Teacher's Desk. We cut the power 50 times: with 1.9.0, 26 classes went on by themselves, 18 only after the teacher looked, and 6 never. With 1.9.1, all 50 went on by themselves.
+- **A card that waits for your folder goes on by itself** as soon as you commit.
+- **What a killed Git leaves behind is repaired:** an old `index.lock`, a desk that is not on its card's branch, a deleted desk, a lost `.classname`.
+- **The class's book (`state.json`) has a seal and a copy.** Damaged or edited by hand, it is put back, and you are told.
+- **A test that hangs** is stopped after ten times what the tests took last time, and at least 3 minutes, instead of 30 minutes. A `"timeout"` on the board still decides.
+- A file moved away from another badge counts as a change to that badge's files. File names in Arabic work with badges. A `.gitattributes` cannot hide a change from the approval screen.
+
 ## What's new in 1.9 — exams
 
 In 1.8 a class built a Snake game: 57 tests passed, the agent wrote "I played it", and a double-click showed a dead page. Now a machine tries the result first.
@@ -89,7 +103,7 @@ With a `lead`, that agent plans the cards itself (`plan add / edit / cancel`), w
 Fixes from two code reviews, each one checked in the code and covered by a test (32 scenario tests in total):
 - **The class state is never wiped.** Before, any failed read gave an empty state that was then written over the real one. Writes retry on Windows and never fall back to a copy.
 - **Locks:** a stale lock can no longer be broken while it is being taken again. Board writes from the CLI, MCP and the Teacher's Desk share one lock, so no change is lost.
-- **Timeouts:** every git call has one. Test and setup commands have the board's `"timeout"` (minutes, 30 by default), and the whole process tree is stopped when it runs out.
+- **Timeouts:** every git call has one. Test and setup commands have the board's `"timeout"` (minutes; see 1.9.1 for what happens without one), and the whole process tree is stopped when it runs out.
 - **Globs:** `**/test/**` no longer matches `src/contest/`. The glue re-checks protected tests itself.
 - **Inputs:** mail goes only to mailbox names; `--` ends the options (the Teacher's Desk uses it for your text); agent names and A2A task ids are validated; the token is compared in constant time.
 - **The Teacher's Desk catches up with 1.7:** parked cards, the new events, and the `tests`, `edit_tests` and `timeout` fields.
@@ -123,3 +137,5 @@ node --test tests/*.test.mjs
 An exam is as good as the sentence it checks: a weak exam lets weak work through, so read the sentences on the approval screen. Page exams need Edge or Chrome; without one, the card waits for you.
 
 The rules stop mistakes, not a determined agent: an agent runs as the same OS user and could reach your folder. Real isolation needs a separate user or a container. Everything is in Git history, so it can be seen and undone.
+
+Measured on 1.9.1: 27 of our 48 attacks still reach the neighbours. 12 need an agent that means harm, but 15 can happen by mistake: a wrong path into another desk, a Git hook, or `git stash`, whose store all desks share (the agents' rules forbid it, nothing stops it yet). The two biggest reasons: all desks share one Git repository and lie next to each other (12), and an agent's name is a word that anybody can say, not a key (6). Code in disguise can still find out that it is being judged (2). On Windows, programs that a test leaves running are not stopped; there, the free port and the fair blame protect the next card.

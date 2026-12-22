@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// TRS Classroom v1.9.0 — class.mjs
+// TRS Classroom v1.9.1 — class.mjs
 // Many AI agents, one Git project, no collisions. Rules: PROTOCOL.md. Agents: skills/classroom/SKILL.md (the lead: LEAD.md)
 // Zero dependencies. Node >= 18, Git >= 2.20.
 //
@@ -40,6 +40,7 @@
 //   start                    start the class: the connected agents get their cards
 //   desk <name>[,<name>]     create named desks in advance (with their MCP settings)
 //   glue                     glue whatever waits in the tray, if the glue stick is free
+//                            (whoever waits in  take  or  lead  starts a glue that died again by itself, and so does the Teacher's Desk)
 //   finish [--force]         the project is done: remove the desks and the glue folder (main, the board and the history stay)
 //   validate [--file f] [--json]    check a board.json without changing anything
 //   a2a [serve] [--port n]   the classroom speaks A2A 1.0 (and 0.3): an agent card for the class and for every agent
@@ -55,9 +56,10 @@ import vm from "node:vm";
 import crypto from "node:crypto";
 import readline from "node:readline";
 import { execFileSync, spawn } from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-const VERSION = "1.9.0";
+const VERSION = "1.9.1";
 const SCRIPT = fileURLToPath(import.meta.url);
 const TICK_MS = Number(process.env.CLASS_TICK_SEC || 10) * 1000;   // glue stick "tick"
 const STALE_MS = Number(process.env.CLASS_STALE_SEC || 120) * 1000; // silent this long = holder is dead
@@ -83,6 +85,11 @@ const FAILS_TO_LEAD = 2; // with a lead: a card whose tests failed this many tim
 const LOCK_MS = Number(process.env.CLASS_LOCK_STALE_SEC || 30) * 1000; // a short lock this old belongs to a process that died or froze
 const EXAM_MS = Number(process.env.CLASS_EXAM_SEC || 120) * 1000;      // one exam may take this long
 const APP_MS = Number(process.env.CLASS_APP_SEC || 180) * 1000;        // the app may take this long to answer (it may build first)
+const HANG_MS = Number(process.env.CLASS_HANG_SEC || 180) * 1000;      // no test run is stopped before this (see testLimit)
+const WAKE_MS = Number(process.env.CLASS_WAKE_SEC || 10) * 1000;       // whoever waits looks after the glue this often
+const RETRY_MS = Number(process.env.CLASS_RETRY_SEC || 60) * 1000;     // a card that waits for something on this computer is tried again this often
+const GITLOCK_MS = Number(process.env.CLASS_GITLOCK_SEC || 60) * 1000; // an index.lock this old, while no git runs, was left by a git that died
+const STAYS = /(^|\/)(node_modules|bower_components|\.yarn|\.pnpm-store|\.venv|venv|vendor|\.bundle|Pods|\.gradle|target|\.dart_tool|__pycache__|\.next|\.turbo|\.env(\.[^/]*)?)\/?$/; // git-ignored things that stay in the glue folder: dependencies, compilers' caches, the teacher's own settings
 
 // ------------------------------------------------------------------ basics
 class Stop extends Error { constructor(m, code = 1) { super(m); this.code = code; } }
@@ -99,16 +106,17 @@ const clamp = (n, lo, hi) => Math.max(lo, Math.min(hi, Number.isFinite(Number(n)
 
 const GIT_TIMEOUT_MS = Number(process.env.CLASS_GIT_TIMEOUT_SEC || 600) * 1000; // generous: a big checkout or merge can be slow, a hung git must not freeze the class
 const timedOut = (e) => e && (e.code === "ETIMEDOUT" || (e.signal && e.status === null));
+const PLAIN = ["-c", "core.quotepath=false"]; // file names as they are: Git would write دليل.md as "\330\257…", and no badge matches that
 function git(cwd, args, { allowFail = false } = {}) {
-  try { return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: GIT_TIMEOUT_MS }).trim(); }
+  try { return execFileSync("git", [...PLAIN, ...args], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: GIT_TIMEOUT_MS }).trim(); }
   catch (e) {
     if (allowFail) return null;
     if (timedOut(e)) die(`git ${args.join(" ")} did not finish within ${Math.round(GIT_TIMEOUT_MS / 60000)} min in ${cwd} (stopped). Is something holding the repository (another git, an editor, an antivirus)? Try again.`);
     die(`git ${args.join(" ")} failed in ${cwd}:\n${String(e.stderr || e.message).trim()}`);
   }
 }
-const gitRaw = (cwd, args) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: GIT_TIMEOUT_MS }); // no trim (porcelain needs its leading spaces)
-const gitOk = (cwd, args) => { try { execFileSync("git", args, { cwd, stdio: "ignore", timeout: GIT_TIMEOUT_MS }); return true; } catch { return false; } };
+const gitRaw = (cwd, args) => execFileSync("git", [...PLAIN, ...args], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: GIT_TIMEOUT_MS }); // no trim (porcelain needs its leading spaces)
+const gitOk = (cwd, args) => { try { execFileSync("git", [...PLAIN, ...args], { cwd, stdio: "ignore", timeout: GIT_TIMEOUT_MS }); return true; } catch { return false; } };
 
 function killTree(p) { // the shell AND what it started (a test runner): on Windows child.kill() stops cmd.exe only
   try {
@@ -116,22 +124,45 @@ function killTree(p) { // the shell AND what it started (a test runner): on Wind
     else process.kill(-p.pid, "SIGKILL"); // the whole process group (spawned detached)
   } catch { try { p.kill("SIGKILL"); } catch {} }
 }
-function runShell(cmd, cwd, env = {}, timeoutMs = 0) { // async on purpose: never freeze the glue tick
+function sweep(run) { // what a test leaves running (a server it forgot, a loop) disturbs every card after it: it is stopped, found by the mark it inherited → how many programs
+  const hit = new Set();
+  if (process.platform === "linux") for (let i = 0, more = true; more && i < 4; i++) {
+    more = false;
+    for (const pid of fs.readdirSync("/proc")) if (/^\d+$/.test(pid) && Number(pid) !== process.pid) try {
+      if (fs.readFileSync(`/proc/${pid}/environ`, "latin1").includes(`CLASS_RUN=${run} `)) { process.kill(Number(pid), "SIGKILL"); hit.add(pid); more = true; }
+    } catch {}
+    if (more) sleepSync(20);
+  }
+  return hit.size;
+}
+const noGlue = (t) => { // an error text names files of the glue folder. The agent must look for them in its own desk, never go there: the folder's name is taken out
+  const dirs = [GLUE_DIR]; try { dirs.push(fs.realpathSync(GLUE_DIR)); } catch {}
+  const re = uniq(dirs.flatMap((d) => [d, encodeURI(d.replace(/\\/g, "/"))])).map((d) => d.split(/[\\/]+/).filter(Boolean).map((x) => x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("[\\\\/]+")).join("|");
+  return String(t).replace(new RegExp(`(?:file:)?[\\\\/]*(?:${re})(?![\\w.-])([\\\\/]*)`, WIN ? "gi" : "g"), (_, more) => (more ? "" : "."));
+};
+function runShell(cmd, cwd, env = {}, timeoutMs = 0, { judge = false, word = null } = {}) { // async on purpose: never freeze the glue tick. judge: tests and exams, nothing they start outlives them. word: what the command says when it reached its end
   return new Promise((resolve) => {
-    const p = spawn(cmd, { cwd, shell: true, env: { ...process.env, ...env }, windowsHide: true, detached: !WIN });
-    let buf = "", head = "", late = false;
+    const run = crypto.randomBytes(8).toString("hex"), t0 = Date.now();
+    const p = spawn(cmd, { cwd, shell: true, env: { ...process.env, ...env, ...(judge ? { CLASS_RUN: `${run} ${DIR}` } : {}) }, windowsHide: true, detached: !WIN });
+    let buf = "", head = "", late = false, ended = null;
     const add = (d) => { buf += d; if (head.length < 40000) head += String(d).slice(0, 40000 - head.length); if (buf.length > 200000) buf = buf.slice(-100000); };
     p.stdout.on("data", add); p.stderr.on("data", add);
     const timer = timeoutMs > 0 ? setTimeout(() => { late = true; killTree(p); }, timeoutMs) : null;
-    p.on("error", (e) => { if (timer) clearTimeout(timer); resolve({ ok: false, code: -1, tail: String(e) }); });
+    const tidy = () => { if (!judge) return 0; const n = sweep(run); if (!WIN) try { process.kill(-p.pid, "SIGKILL"); } catch {} return n; };
+    p.on("error", (e) => { clearTimeout(timer); resolve({ ok: false, code: -1, tail: String(e) }); });
+    p.on("exit", () => { ended = setTimeout(() => { tidy(); p.stdout.destroy(); p.stderr.destroy(); }, 2000); }); // it ended, but something it started keeps its output open
     p.on("close", (code) => {
-      if (timer) clearTimeout(timer);
-      if (late) return resolve({ ok: false, code: -1, timedOut: true, tail: `Stopped after ${timeoutMs >= 60000 ? `${Math.round(timeoutMs / 60000)} min` : `${Math.round(timeoutMs / 1000)} s`} ("timeout" on the board): the command did not finish — a test that hangs (waits for input, a server that never stops, an endless loop)?\n${failText(head, buf)}`.trim() });
-      resolve({ ok: code === 0, code, tail: failText(head, buf) });
+      clearTimeout(timer); clearTimeout(ended);
+      const left = tidy(), said = !word || buf.includes(word), text = (t) => (cwd === GLUE_DIR ? noGlue(t) : t);
+      if (word) { buf = buf.replaceAll(word, ""); head = head.replaceAll(word, ""); }
+      const r = { code, ms: Date.now() - t0, left, said };
+      if (late) return resolve({ ...r, ok: false, code: -1, timedOut: true, tail: text(`Stopped after ${timeoutMs >= 60000 ? `${Math.round(timeoutMs / 60000)} min` : `${Math.round(timeoutMs / 1000)} s`} ("timeout" on the board): the command did not finish — a test that hangs (waits for input, a server that never stops, an endless loop)?\n${failText(head, buf)}`.trim()) });
+      resolve({ ...r, ok: code === 0, tail: text(failText(head, buf)) });
     });
   });
 }
 const cmdTimeout = () => (Number(B?.timeout) > 0 ? Number(B.timeout) : 30) * 60000; // board "timeout": minutes for test and setup (default 30)
+const testLimit = () => (Number(B?.timeout) > 0 ? cmdTimeout() : Math.min(cmdTimeout(), Math.max(HANG_MS, 10 * (readState().testMs || 0)))); // without one: ten times what the tests took when they last passed, and at least 3 minutes. One endless test must not hold the class for half an hour
 // what a failed command said, in at most 3 KB: the FIRST failure (where things went wrong) and the last lines (the summary)
 const FAIL_STRONG = /^\s*not ok\b|^\s*[✗✖×]\s|^\s*FAIL\b|^\s*●\s|^E\s{2,}|Traceback \(most recent|^panic:|^error(\[|:)|^\s*\d+\) /; // TAP, jest/vitest, pytest, Python, Go, Rust, mocha
 const ERR_RE = /(error|fail|failed|failing|exception|assert|traceback|panic|cannot find|not defined|expected)/i;
@@ -212,7 +243,7 @@ function checkBoard(b) {
   if (b.test !== undefined && typeof b.test !== "string") E("test", "The test command must be text, like npm test.");
   if (!b.test) W("test", "There is no test command, so the glue cannot tell whether main still works.");
   else if (typeof b.test === "string" && !looksLikeTests(b.test)) W("test", `The test command "${b.test}" looks like a build or install only: the glue can tell that main builds, not that it works. Add real tests (for example npm test) — every guarantee of the classroom rests on them.`);
-  if (b.timeout !== undefined && !(Number.isFinite(b.timeout) && b.timeout > 0)) E("timeout", "\"timeout\" is the minutes a test or setup run may take before it is stopped (a number above 0; 30 when left out).");
+  if (b.timeout !== undefined && !(Number.isFinite(b.timeout) && b.timeout > 0)) E("timeout", "\"timeout\" is the minutes a test or setup run may take before it is stopped (a number above 0). Left out: the tests get ten times what they took last time, at least 3 minutes, and the setup 30.");
   if (b.tests !== undefined && (!Array.isArray(b.tests) || b.tests.some((p) => typeof p !== "string" || !p.trim()))) E("tests", "\"tests\" (which files are tests) must be a list of path patterns like tests/** or **/*.test.js.");
   if (b.setup !== undefined && typeof b.setup !== "string") E("setup", "The setup command must be text, like npm ci.");
   if (b.start !== undefined && typeof b.start !== "string") E("start", "The start command (it runs the app for page exams) must be text, like npx vite --port {port}.");
@@ -363,7 +394,7 @@ function locate() {
   ROOT = path.resolve(git(top, ["worktree", "list", "--porcelain"]).split("\n")[0].slice("worktree ".length));
   DIR = path.join(path.resolve(ROOT, git(ROOT, ["rev-parse", "--git-common-dir"])), "classroom");
   F = { state: path.join(DIR, "state.json"), lock: path.join(DIR, "state.lock"), glue: path.join(DIR, "glue.lock"), mail: path.join(DIR, "mail"), log: path.join(DIR, "log.jsonl"), setup: path.join(DIR, "setup"), agents: path.join(DIR, "agents"), glueLog: path.join(DIR, "glue.log"),
-    events: path.join(DIR, "events.jsonl"), boardLock: path.join(DIR, "board.lock"), lead: path.join(DIR, "lead.json"), plans: path.join(DIR, "plans"), a2a: path.join(DIR, "a2a.json"), a2aDir: path.join(DIR, "a2a"), a2aLog: path.join(DIR, "a2a.log") };
+    copy: path.join(DIR, "state.good.json"), was: path.join(DIR, "glue.before.json"), events: path.join(DIR, "events.jsonl"), boardLock: path.join(DIR, "board.lock"), lead: path.join(DIR, "lead.json"), plans: path.join(DIR, "plans"), a2a: path.join(DIR, "a2a.json"), a2aDir: path.join(DIR, "a2a"), a2aLog: path.join(DIR, "a2a.log") };
   GLUE_DIR = path.join(path.dirname(ROOT), `${path.basename(ROOT)}-glue`);
 }
 const deskDir = (name) => path.join(path.dirname(ROOT), `${path.basename(ROOT)}-${NUMBERED.test(name) ? name : `desk-${name}`}`);
@@ -413,7 +444,7 @@ const readyFor = (st, name) => !!holding(st, name, ["doing", "returned"]) || pic
 const classOpen = () => !!B.lead && B.closed !== true; // with a lead, more cards may come: the class stays open until the lead (or the teacher) closes the board
 const anythingLeft = (st, name) => !!holding(st, name, WORN) || B.cards.some((x) => (fresh(st, x) || st.cards[x.id]?.status === "lead-wait") && !x.cancelled && mine4(x, name)) || (classOpen() && !isLead(name));
 
-try { locate(); reloadBoard(); }
+try { if (CMD !== "_exam") { locate(); reloadBoard(); } }
 catch (e) {
   if (!(e instanceof Stop)) throw e;
   if (CMD !== "mcp") { process.stderr.write(`class: ${e.message}\n`); process.exit(e.code); }
@@ -421,7 +452,11 @@ catch (e) {
 }
 
 // ------------------------------------------------------------------ identity
-function deskName() { try { return fs.readFileSync(path.join(top, ".classname"), "utf8").trim() || null; } catch { return null; } }
+function deskName() { // the .classname file, and when that is gone (git clean -fdx) the name of the folder: <project>-desk-3 is desk-3
+  try { const n = fs.readFileSync(path.join(top, ".classname"), "utf8").trim(); if (n) return n; } catch {}
+  const b = path.basename(top), r = `${path.basename(ROOT)}-`; if (path.resolve(top) === ROOT || path.dirname(path.resolve(top)) !== path.dirname(ROOT) || !b.startsWith(`${r}desk-`)) return null;
+  const n = b.slice(r.length); return NUMBERED.test(n) ? n : n.slice(5) || null;
+}
 const agentName = () => OPT.as || process.env.CLASS_NAME || deskName(); // a desk made by "desk" knows its owner
 function checkName(name) {
   if (!NAME_RE.test(name) || RESERVED.includes(name)) die(`"${name}" is not a valid name (lowercase letters, digits, - and _)`);
@@ -441,16 +476,40 @@ function teacherOnly(cmd) { // agents run inside their desks; the teacher runs i
 const empty = () => ({ cards: {}, desks: {}, seen: {}, tray: [] });
 const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 const BUSY = ["EBUSY", "EPERM", "EACCES", "EAGAIN"]; // Windows: a file held for a moment (antivirus, indexer, another reader)
-function readState() { // a missing file is a new class; ANY other problem stops the command — never an empty state that would be written over the real one
+// The book (state.json) carries a seal, and the last good page is kept twice. A book that was damaged, or changed by another hand
+// (an agent that "repairs" it), is not believed: the copy counts, and the next one who writes puts it back.
+const seal = ({ sum, ...s }) => crypto.createHash("sha1").update(JSON.stringify(s)).digest("hex").slice(0, 16);
+let BOOK = null; // why the last reading used the copy
+function goodCopy() { try { const c = JSON.parse(fs.readFileSync(F.copy, "utf8")); return c.sum && seal(c) === c.sum ? c : null; } catch { return null; } }
+const isOld = (t) => { const v = /(\d+)\.(\d+)\.(\d+)/.exec(t || ""); return !!v && v[1] * 1e6 + v[2] * 1e3 + Number(v[3]) < 1009001; };
+const oldDesks = (s) => Object.keys(s.desks || {}).filter((n) => { try { const fd = fs.openSync(path.join(deskDir(n), "class.mjs"), "r"), b = Buffer.alloc(120); fs.readSync(fd, b, 0, 120, 0); fs.closeSync(fd); return isOld(/TRS Classroom v[\d.]+/.exec(b.toString("utf8"))?.[0]); } catch { return false; } });
+function oldHands(s, copy) { // desks and MCP servers from before 1.9.1 write the book without a seal of their own: while one is around, or was when the copy was made, its writing counts
+  if (copy.old?.length || oldDesks(s).length) return true;
+  try { return fs.readdirSync(F.agents).some((f) => { const a = JSON.parse(fs.readFileSync(path.join(F.agents, f), "utf8")); return a.via === "mcp" && isOld(a.version) && Date.now() - Date.parse(a.lastSeen) < 600000; }); } catch { return false; }
+}
+function readState() { // no book and no copy is a new class; ANY other problem stops the command — never an empty state that would be written over the real one
   let last;
   for (let i = 0; i < 8; i++) {
     let text;
     try { text = fs.readFileSync(F.state, "utf8"); }
-    catch (e) { if (e.code === "ENOENT") return empty(); last = e; if (!BUSY.includes(e.code)) break; sleepSync(25 * (i + 1)); continue; }
-    try { return { ...empty(), ...JSON.parse(text) }; }
-    catch (e) { last = e; sleepSync(25 * (i + 1)); } // writes are atomic (rename), so a bad read is a passing glitch; a file that stays bad is real damage
+    catch (e) { if (e.code === "ENOENT") { const c = goodCopy(); if (!c) { BOOK = null; return empty(); } BOOK = "it was gone"; return { ...empty(), ...c }; } last = e; if (!BUSY.includes(e.code)) break; sleepSync(25 * (i + 1)); continue; }
+    try {
+      const s = JSON.parse(text), c = s.sum && seal(s) === s.sum ? null : goodCopy(); // no seal and no copy: a class from before 1.9.1
+      if (!c || (s.sum && oldHands(s, c))) { BOOK = null; return { ...empty(), ...s }; }
+      BOOK = "another hand than the classroom's had changed it"; return { ...empty(), ...c };
+    } catch (e) { last = e; if (i >= 2) { const c = goodCopy(); if (c) { BOOK = "it was damaged"; return { ...empty(), ...c }; } } sleepSync(25 * (i + 1)); } // writes are atomic (rename), so a bad read is a passing glitch; a file that stays bad is real damage
   }
   die(`The class state (${F.state}) cannot be read: ${last?.code || last?.message || last}. Nothing was changed. Try again; if it repeats, the file is damaged — a copy of every earlier board is in .git/classroom/plans, and git keeps every commit.`);
+}
+function writeState(st, mine) { // twice: the book, then its copy
+  const why = BOOK; BOOK = null;
+  if (why) try { fs.copyFileSync(F.state, path.join(DIR, "state.bad.json")); } catch {}
+  const old = oldDesks(st); if (old.length) st.old = old; else delete st.old;
+  st.sum = seal(st); const text = JSON.stringify(st, null, 2);
+  writeAtomic(F.state, text, mine); try { writeAtomic(F.copy, text); } catch {}
+  if (!why) return;
+  log("glue", "BOOK", { why });
+  sendMail("glue", "teacher", `The class's book (.git/classroom/state.json) was put back from its copy: ${why}. No card and no file was lost, and the class goes on. What was there is kept in state.bad.json. Nobody edits this file: cards move with the commands only (ok, no, give, plan).`);
 }
 function writeAtomic(file, text, mine = null) { // mine: throws when the lock this write relies on was lost
   const t = `${file}.${process.pid}.${crypto.randomBytes(3).toString("hex")}.tmp`;
@@ -501,7 +560,7 @@ async function withLock(fn) { // milliseconds only: never run git merges, setup 
   for (;;) {
     const t = tryLock(F.lock);
     if (t) {
-      try { const st = readState(), r = fn(st); writeAtomic(F.state, JSON.stringify(st, null, 2), () => { if (!ownsLock(F.lock, t)) throw new LockLost(); }); return r; }
+      try { const st = readState(), r = fn(st); writeState(st, () => { if (!ownsLock(F.lock, t)) throw new LockLost(); }); return r; }
       catch (e) { if (!(e instanceof LockLost)) throw e; until = Date.now() + 20000; continue; } // we froze and someone took over: nothing was written, start again from the state as it is now
       finally { freeLock(F.lock, t); }
     }
@@ -542,6 +601,16 @@ function readMail(who) {
 
 // ------------------------------------------------------------------ desks
 const isDirty = (dir) => !!git(dir, ["status", "--porcelain"]);
+const gitLock = (dir) => { const f = git(dir, ["rev-parse", "--git-path", "index.lock"], { allowFail: true }), p = f && path.resolve(dir, f); try { return p ? { p, age: Date.now() - fs.statSync(p).mtimeMs } : null; } catch { return null; } };
+function gitRuns() { // is any git at work on this computer? When we cannot tell: yes
+  try { return WIN ? /git\.exe/i.test(execFileSync("tasklist", ["/FI", "IMAGENAME eq git.exe", "/NH"], { encoding: "utf8", windowsHide: true, timeout: 20000 })) : lines(execFileSync("ps", ["-A", "-o", "comm="], { encoding: "utf8", timeout: 20000 })).some((c) => path.basename(c) === "git"); }
+  catch { return true; }
+}
+function freeGitLock(dir, ours = false) { // a git that was killed leaves index.lock, and every git after it says no for ever. Removed only when it is old and no git runs (ours: the glue folder, where only the holder of the stick works)
+  const l = gitLock(dir); if (!l || l.age < (ours ? 2000 : GITLOCK_MS) || (!ours && gitRuns())) return false;
+  try { fs.rmSync(l.p, { force: true }); } catch { return false; }
+  log("glue", "GIT_LOCK_REMOVED", { file: l.p }); return true;
+}
 const onBranch = (dir, id) => fs.existsSync(path.join(dir, ".git")) && git(dir, ["rev-parse", "--abbrev-ref", "HEAD"], { allowFail: true }) === `card-${id}`;
 const tracked = (dir, rel) => gitOk(dir, ["ls-files", "--error-unmatch", "--", rel]);
 function writeMcpConfigs(dir) { // Claude Code: .mcp.json, Cursor: .cursor/mcp.json, Antigravity: .agents/mcp_config.json — all point at the teacher's class.mjs
@@ -649,8 +718,21 @@ function testsIn(raw) { // name-status lines → the protected test files change
   }
   return hit;
 }
+function comeHome(desk, id) { // the desk belongs on the branch of its card. After a take that was cut off, or on a branch the agent made itself, it is put back there with all its work
+  const br = `card-${id}`;
+  if (!fs.existsSync(path.join(desk, ".git")) || onBranch(desk, id)) return;
+  const has = gitOk(desk, ["rev-parse", "--verify", "-q", `refs/heads/${br}`]);
+  const others = lines(git(desk, ["branch", "--contains", "HEAD", "--format=%(refname:short)", "--list", "card-*"], { allowFail: true }) || "").filter((b) => b !== br); // another card's work never comes along
+  const own = !others.length && Number(git(desk, ["rev-list", "--count", `${MAIN}..HEAD`], { allowFail: true })) > 0;
+  const ways = [];
+  if (own && (!has || gitOk(desk, ["merge-base", "--is-ancestor", br, "HEAD"]))) ways.push(["switch", "-q", "-C", br]); // its commits are this card's work: the card's branch moves here
+  ways.push(has ? ["switch", "-q", br] : ["switch", "-q", "-C", br, MAIN]);
+  if (!has && !others.length) ways.push(["switch", "-q", "-C", br]);
+  if (!ways.some((w) => gitOk(desk, w))) die(`Your desk is not on branch ${br}, and it cannot go back by itself:\n${(() => { try { execFileSync("git", ways[0], { cwd: desk, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }); return ""; } catch (e) { return String(e.stderr || e.message).trim(); } })()}\nKeep your files, finish or stop what Git is in the middle of (git status tells), then run  git switch ${br}`);
+  log("glue", "DESK_BACK", { card: id });
+}
 function ensureDesk(dir, name) {
-  if (!fs.existsSync(path.join(dir, ".git"))) git(ROOT, ["worktree", "add", "--detach", dir, MAIN]);
+  if (!fs.existsSync(path.join(dir, ".git"))) { git(ROOT, ["worktree", "prune"], { allowFail: true }); git(ROOT, ["worktree", "add", "--detach", dir, MAIN]); } // prune: a desk that somebody deleted may be made again
   if (!name) return;
   // per-desk files are ignored by Git in every desk (info/exclude is shared by all worktrees)
   const ex = path.join(path.dirname(DIR), "info", "exclude");
@@ -676,7 +758,7 @@ async function prepare(dir) { // re-run setup only when setup_when files change
   out(`  setting up ${path.basename(dir)}: ${B.setup}`);
   const r = await runShell(B.setup, dir, {}, cmdTimeout());
   if (r.ok) { fs.mkdirSync(F.setup, { recursive: true }); fs.writeFileSync(markFile, want); }
-  return r;
+  return { ...r, ran: true };
 }
 const author = (name) => ["-c", `user.name=${name}`, "-c", `user.email=${name}@classroom.local`];
 function keepOldBranch(id) { // a card starting again keeps the earlier work: card-<id> becomes card-<id>-try<n>
@@ -692,7 +774,8 @@ function keepOldBranch(id) { // a card starting again keeps the earlier work: ca
 // ------------------------------------------------------------------ exams: .exams/<card>.mjs
 // Written BEFORE the work, by the lead or the teacher, never by the agent that does the card. Without the card the exam fails; with it, it passes.
 // Line 1 is one plain sentence for the teacher. Then it is one of two kinds:
-//   a Node script   exit code 0 = pass. It runs in the project folder; PORT is a free port. Any language: it may run your program and read what it prints.
+//   a Node script   pass = it reaches its own end with exit code 0. Code that it loads and that calls process.exit ends it too early: that is no pass.
+//                   It runs in the project folder; PORT is a free port. Any language: it may run your program as a process of its own and read what it prints.
 //   a page exam     "// open: web/index.html" (a file, like a double-click) or "// open: /" (the running app). Its code runs inside the page, in the
 //                   Edge or Chrome of this computer (hidden), with the tools below. A page that breaks fails the exam by itself.
 const examPage = (t) => (/^\s*\/\/\s*open:\s*(.+?)\s*$/m.exec(String(t || "").split("\n").slice(0, 6).join("\n")) || [])[1] || null;
@@ -815,7 +898,7 @@ async function openBrowser() {
     b.wait.set(id, (m) => { clearTimeout(t); resolve(m); });
     to.write(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }) + "\0");
   });
-  const v = await b.call("Browser.getVersion", {}, undefined, 30000);
+  const v = await b.call("Browser.getVersion", {}, undefined, 30000); b.agent = String(v.result?.userAgent || "").replace(/Headless/g, "");
   if (v.error) { await closeBrowser(); throw new Error(`the browser did not start (${path.basename(exe)}: ${v.error.message})`); }
   return b;
 }
@@ -850,7 +933,8 @@ async function startApp(dir, bench) { // the app for "// open: /…": the board'
     return {};
   }
   const port = await freePort(); let said = "", code = null; const until = Date.now() + APP_MS, cmd = B.start.replaceAll("{port}", String(port));
-  const p = bench.p = spawn(process.execPath, [SCRIPT, "_app", "--", cmd], { cwd: dir, windowsHide: true, stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, PORT: String(port), CLASS_DESK: "exam", BROWSER: "none" } });
+  bench.run = crypto.randomBytes(8).toString("hex");
+  const p = bench.p = spawn(process.execPath, [SCRIPT, "_app", "--", cmd], { cwd: dir, windowsHide: true, stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, PORT: String(port), BROWSER: "none", CLASS_RUN: `${bench.run} ${DIR}` } });
   p.stdin.on("error", () => {});
   for (const o of [p.stdout, p.stderr]) o.on("data", (d) => { said = (said + d).slice(-20000); });
   p.on("error", (e) => { code = -1; said += e.message; }); p.on("exit", (c) => { code = c ?? -1; });
@@ -860,7 +944,7 @@ async function startApp(dir, bench) { // the app for "// open: /…": the board'
     if (up) { bench.url = up; return {}; }
     await sleep(150);
   }
-  const tail = said.trim().split("\n").slice(-10).join("\n");
+  const tail = (dir === GLUE_DIR ? noGlue(said) : said).trim().split("\n").slice(-10).join("\n");
   await stopApp(bench);
   const word = cmd.trim().split(/\s+/)[0].replace(/"/g, ""); // Windows says "not recognized" in its own language, so ask it whether the program exists
   const missing = WIN && code !== null && !/[\\/]|^(cd|set|call|start|echo|pushd)$/i.test(word) && (() => { try { execFileSync("where", [word], { stdio: "ignore", windowsHide: true, timeout: 20000 }); return false; } catch { return true; } })();
@@ -868,21 +952,41 @@ async function startApp(dir, bench) { // the app for "// open: /…": the board'
   return { ok: false, why: `The app did not start (${cmd})${code === null ? `: no answer in ${Math.round(APP_MS / 1000)} s` : ""}:\n${tail}` };
 }
 async function stopApp(bench) {
-  const { p, srv } = bench; delete bench.p; delete bench.srv; delete bench.url;
+  const { p, srv, run } = bench; delete bench.p; delete bench.srv; delete bench.url; delete bench.run;
   if (srv) { srv.closeAllConnections?.(); srv.close(); }
   if (p && p.exitCode === null && p.signalCode === null) { const gone = new Promise((r) => p.on("exit", () => r(true))); p.stdin.end(); if (!(await Promise.race([gone, sleep(5000)]))) killTree(p); } // it stops the app and ends; then the app's files are free again
+  if (run) sweep(run);
 }
 
+async function examFile(file) { // internal, for  _exam : runs a Node exam, and says the password at its end, so the glue knows that nothing cut it short
+  const word = process.env.CLASS_END, exit = process.exit.bind(process); delete process.env.CLASS_END;
+  const say = () => { try { fs.writeSync(1, `\n${word}\n`); } catch {} };
+  const caller = () => { const old = Error.prepareStackTrace; try { Error.prepareStackTrace = (_, t) => t; return String(new Error().stack[2]?.getFileName() || ""); } finally { Error.prepareStackTrace = old; } };
+  process.exit = (code) => { // the exam itself may end with process.exit(0); the code it judges may not end it
+    const from = caller();
+    if (!(code ?? process.exitCode)) { if (/[\\/]\.exams[\\/]/.test(from)) say(); else fs.writeSync(2, `process.exit was called in ${from.replace(/^file:\/+(?=[A-Za-z]:)/, "").replace(/^file:\/\//, "")}\n`); }
+    exit(code);
+  };
+  syncBuiltinESMExports();
+  process.argv = [process.argv[0], file];
+  let end = false; process.once("beforeExit", () => { if (end) say(); });
+  await import(pathToFileURL(file).href);
+  end = true;
+}
 async function runExam(dir, id, { shot = null, bench = null, hurry = false } = {}) { // → { ok: true } | { ok: false, why } | { cannot: why } (page: true for page exams). hurry: we expect it to fail, so do not wait long for what will not come
   const t = examText(dir, id); if (t === null) return { cannot: "it has no exam" };
   const open = examPage(t);
   if (!open) {
-    const r = await runShell(`"${process.execPath}" ".exams/${id}.mjs"`, dir, { PORT: String(await freePort()), CLASS_DESK: "exam" }, EXAM_MS);
-    return r.ok ? { ok: true } : { ok: false, why: r.timedOut ? `It did not finish in ${Math.round(EXAM_MS / 1000)} s.` : r.tail.split("\n").filter((l) => !/node:internal|^Node\.js v\d/.test(l)).join("\n").replace(/\n{3,}/g, "\n\n").trim() || `It stopped with code ${r.code}.` };
+    const word = crypto.randomBytes(9).toString("hex");
+    const r = await runShell(`"${process.execPath}" "${SCRIPT}" _exam ".exams/${id}.mjs"`, dir, { PORT: String(await freePort()), CLASS_END: word }, EXAM_MS, { judge: true, word });
+    if (r.ok && r.said) return { ok: true, left: r.left };
+    const text = r.tail.split("\n").filter((l) => !/node:internal|^Node\.js v\d|\bexamFile\b|class\.mjs:\d+/.test(l)).join("\n").replace(/\n{3,}/g, "\n\n").trim();
+    if (r.ok) return { ok: false, why: `The exam never reached its end: the program stopped it.\n${text}\nCode that other files load must not call process.exit. A command-line program runs as a process of its own: the file that people start calls process.exit, the files that others import do not.` };
+    return { ok: false, why: r.timedOut ? `It did not finish in ${Math.round(EXAM_MS / 1000)} s.` : text || `It stopped with code ${r.code}.` };
   }
-  const own = bench || {};
-  try { return { page: true, ...(await pageExam(dir, open, t, shot, own, hurry ? 2 : 3600)) }; }
-  catch (e) { return { page: true, cannot: e.message }; }
+  const own = bench || {}, text = (r) => { if (dir === GLUE_DIR) for (const k of ["why", "cannot"]) if (r[k]) r[k] = noGlue(r[k]); return r; }; // the browser names files too
+  try { return text({ page: true, ...(await pageExam(dir, open, t, shot, own, hurry ? 2 : 3600)) }); }
+  catch (e) { return text({ page: true, cannot: e.message }); }
   finally { if (!bench) await stopApp(own); }
 }
 async function fairExam(dir, id, o = {}) { // a page depends on timing: its failure counts only when it happens twice, the second time on a freshly started app
@@ -930,6 +1034,8 @@ async function pageExam(dir, open, text, shot, bench, patience) { // open the pa
     blank = (await say("Page.getFrameTree")).result?.frameTree?.frame?.loaderId; // the empty page of the new window is not the page we wait for
     await say("Page.setLifecycleEventsEnabled", { enabled: true });
     await say("Emulation.setFocusEmulationEnabled", { enabled: true }); // a game that pauses in the background must not pause here
+    if (b.agent) await say("Emulation.setUserAgentOverride", { userAgent: b.agent }); // a page must not be able to tell that it is judged
+    await say("Page.addScriptToEvaluateOnNewDocument", { source: "Object.defineProperty(Navigator.prototype, 'webdriver', { get: () => false, configurable: true });" });
     const nav = await say("Page.navigate", { url }, 60000);
     if (nav.result?.errorText) return { ok: false, why: `The page did not open: ${nav.result.errorText}` };
     if (!(await opened(1, 60000))) errors.push("The page did not finish loading.");
@@ -978,18 +1084,20 @@ function tryTakeGlue() { // ALWAYS called inside withLock
 const ownGlue = () => { try { return fs.readFileSync(path.join(F.glue, "tick"), "utf8") === glueToken; } catch { return false; } };
 function releaseGlue() { if (ownGlue()) fs.rmSync(F.glue, { recursive: true, force: true }); glueToken = null; } // inside withLock
 
-function spawnGlue(by) { // MCP mode: glue in a separate process so the agent's tool call never times out
+const guard = () => { const f = path.join(ROOT, "class.mjs"); return fs.existsSync(f) ? f : SCRIPT; }; // the judge is the project's own copy of this file, never the one in a desk: an agent can change that one
+const same = (a, b) => { try { [a, b] = [fs.realpathSync(a), fs.realpathSync(b)]; } catch {} return WIN ? a.toLowerCase() === b.toLowerCase() : a === b; };
+function spawnGlue(by) { // glue in a separate process, in the background: the agent's tool call never times out
   fs.mkdirSync(DIR, { recursive: true });
   try { if (fs.statSync(F.glueLog).size > 1e6) fs.writeFileSync(F.glueLog, fs.readFileSync(F.glueLog, "utf8").slice(-200000)); } catch {}
   fs.appendFileSync(F.glueLog, `\n[${now()}] glue started by ${by}\n`);
   const fd = fs.openSync(F.glueLog, "a");
-  const child = spawn(process.execPath, [SCRIPT, "glue"], { cwd: ROOT, detached: true, stdio: ["ignore", fd, fd], windowsHide: true });
+  const child = spawn(process.execPath, [guard(), "glue"], { cwd: ROOT, detached: true, stdio: ["ignore", fd, fd], windowsHide: true });
   child.unref(); fs.closeSync(fd);
 }
 
 function giveBack(st, id, from, reason, kind = null) {
   const c = st.cards[id];
-  c.status = "returned"; c.reason = reason; for (const k of ["approved", "look", "red", "wait"]) delete c[k];
+  c.status = "returned"; c.reason = reason; for (const k of ["approved", "look", "red", "wait", "block"]) delete c[k];
   c.returns = (c.returns || 0) + 1;
   if (kind === "tests") c.fails = (c.fails || 0) + 1;
   st.tray = st.tray.filter((x) => x !== id);
@@ -1039,16 +1147,19 @@ async function glue() {
   const tick = setInterval(() => { try { const d = new Date(); fs.utimesSync(path.join(F.glue, "tick"), d, d); } catch {} }, TICK_MS);
   const tried = new Set();
   try {
+    try { BEFORE = JSON.parse(fs.readFileSync(F.was, "utf8")); wipeIgnored(); } catch {} // the last glue was cut off: what its tests left goes now
+    BEFORE = null;
     for (;;) {
       const next = await withLock((st) => {
         const id = st.tray.find((x) => { const c = st.cards[x]; return c && (c.status === "tray" || c.status === "folder-wait") && !tried.has(`${x}@${c.rev}`); });
-        if (!id) { releaseGlue(); return null; } // checked empty + released together: no lost wake-up
+        if (!id) { fs.rmSync(F.was, { force: true }); BEFORE = null; releaseGlue(); return null; } // checked empty + released together: no lost wake-up
         return { id, ...st.cards[id] };
       });
       if (!next) return;
       tried.add(`${next.id}@${next.rev}`);
       const red = readState().red;
       await land(next);
+      try { wipeIgnored(); } catch {} // the folder rests as clean as it was
       if (red && !readState().red) tried.clear(); // main works again: the cards that waited for that get another try now
     }
   } catch (e) {
@@ -1057,45 +1168,103 @@ async function glue() {
   } finally { clearInterval(tick); await closeBrowser(); }
 }
 
-function glueAt(sha, setup = true) { // put the glue folder on this commit, clean, with its dependencies
-  for (let i = 0; ; i++) { // Windows: a program that just stopped may hold a file for a moment
-    if (gitOk(GLUE_DIR, ["checkout", "-q", "--detach", "-f", sha]) && gitOk(GLUE_DIR, ["clean", "-fdq"])) break;
-    if (i >= 8) { git(GLUE_DIR, ["checkout", "-q", "--detach", "-f", sha]); git(GLUE_DIR, ["clean", "-fdq"]); break; }
-    sleepSync(100 * (i + 1));
-  }
-  return setup ? prepare(GLUE_DIR) : { ok: true };
+// The folder is the same for every card, so nothing of one judgement may reach the next: tracked files come from the commit, new files go, and
+// git-ignored files that appeared since the glue began go too (a cache, a database a test made). What was there before stays: dependencies, a .env you put there.
+const ignoredIn = (dir) => gitRaw(dir, ["ls-files", "-o", "-i", "--exclude-standard", "--directory", "-z"]).split("\0").filter(Boolean);
+let BEFORE = null; // the ignored files that belong there
+function keepIgnored(more = []) { BEFORE = uniq([...(BEFORE || []), ...ignoredIn(GLUE_DIR), ...more]); try { fs.writeFileSync(F.was, JSON.stringify(BEFORE)); } catch {} }
+function wipeIgnored() {
+  if (!BEFORE) return;
+  for (const f of ignoredIn(GLUE_DIR)) if (!BEFORE.includes(f) && !STAYS.test(f)) try { fs.rmSync(path.join(GLUE_DIR, f), { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch { out(`  (could not remove ${f}, which a test left in the glue folder: a program still uses it)`); }
 }
-async function mainIsRed(m, head) { // the tests fail with a card: do they fail on main without it too? Asked only when main has something the glue never tested
+async function glueAt(sha, setup = true) { // put the glue folder on this commit, clean, with its dependencies
+  for (let i = 0; ; i++) { // Windows: a program that just stopped may hold a file for a moment
+    if (gitOk(GLUE_DIR, ["checkout", "-q", "--detach", "-f", sha]) && gitOk(GLUE_DIR, ["clean", "-ffdq"])) break;
+    freeGitLock(GLUE_DIR, true);
+    if (i >= 8) { git(GLUE_DIR, ["checkout", "-q", "--detach", "-f", sha]); git(GLUE_DIR, ["clean", "-ffdq"]); break; }
+    await sleep(100 * (i + 1));
+  }
+  wipeIgnored();
+  if (!setup) return { ok: true };
+  const p = await prepare(GLUE_DIR);
+  if (p.ran && BEFORE) keepIgnored(); // what setup makes belongs there
+  return p;
+}
+const runTests = async (limit = testLimit()) => runShell(B.test, GLUE_DIR, { PORT: String(await freePort()) }, limit, { judge: true }); // a new port each time: a server that an earlier test left cannot be in the way
+// A verdict counts only when the files it is about stood still. Somebody may edit one in the glue folder meanwhile, by mistake (a path in an error message) or to pass.
+async function steady(run, sha, watch) { // → the result, with hit: the files that moved both times
+  const print = () => Object.fromEntries(lines(git(GLUE_DIR, ["diff", "--name-only", "--no-renames", "HEAD"], { allowFail: true }) || "").filter(watch).map((f) => { try { return [f, crypto.createHash("sha1").update(fs.readFileSync(path.join(GLUE_DIR, f))).digest("hex")]; } catch { return [f, "gone"]; } }));
+  for (let i = 0; ; i++) {
+    const a = print(), r = await run(), z = print(), hit = Object.keys({ ...a, ...z }).filter((f) => a[f] !== z[f]);
+    if (r.left) out(`  (stopped ${r.left} program${r.left > 1 ? "s" : ""} that the test left running)`);
+    if (!hit.length) return r;
+    if (i) return { ...r, hit };
+    out(`  somebody changed ${hit.slice(0, 5).join(", ")} in the glue folder meanwhile: once more, on the commit itself`);
+    await glueAt(sha);
+  }
+}
+// A card that changes HOW the work is tested judges itself, and code that asks whether it is being judged can behave well only then: a person looks.
+const RUNNERS = /(^|\/)((vitest|jest|playwright|cypress|karma|ava|mocha|nyc|c8)\.(config|setup)\.[a-z]+|\.mocharc(\.[a-z]+)?|pytest\.ini|tox\.ini|conftest\.py|phpunit\.xml(\.dist)?|\.rspec)$/;
+function judgeChanged(m, files) {
+  const hit = [], at = (sha, f) => git(GLUE_DIR, ["show", `${sha}:${f}`], { allowFail: true });
+  const scripts = (sha, f) => { try { return JSON.parse(at(sha, f)).scripts || {}; } catch { return {}; } };
+  for (const f of files) {
+    if (RUNNERS.test(f) && at(m, f) !== null) hit.push(f);
+    if (!/(^|\/)package\.json$/.test(f)) continue;
+    const a = scripts(m, f), z = scripts("HEAD", f), used = new Set();
+    const add = (cmd) => { for (const [, w] of String(cmd || "").matchAll(/\b(?:npm|pnpm|yarn|bun)\s+(?:-\S+\s+)*(?:run(?:-script)?\s+)?([\w:.-]+)/g)) { const n = w === "t" ? "test" : w; if (a[n] !== undefined && !used.has(n)) for (const k of [n, `pre${n}`, `post${n}`]) { used.add(k); add(a[k]); } } };
+    add(B.test);
+    for (const n of used) if (a[n] !== z[n]) hit.push(`${f} "${n}": ${a[n] === undefined ? "nothing" : `"${a[n]}"`} → ${z[n] === undefined ? "nothing" : `"${z[n]}"`}`);
+  }
+  return hit;
+}
+function asksIfJudged(m, files) {
+  const re = `CLASS_(RUN|END|DESK|EXAM)|navigator\\.webdriver|HeadlessChrome|["'\`/]-glue|${path.basename(GLUE_DIR).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`;
+  const count = (sha) => new Map(lines(git(GLUE_DIR, ["grep", "-a", "-c", "-E", re, sha], { allowFail: true }) || "").map((l) => /^[^:]*:(.*):(\d+)$/.exec(l)).filter(Boolean).map(([, f, n]) => [f, Number(n)]));
+  const now_ = count("HEAD"); if (![...now_.keys()].some((f) => files.includes(f))) return [];
+  const was = count(m);
+  return [...now_].filter(([f, n]) => files.includes(f) && n > (was.get(f) || 0)).map(([f]) => f);
+}
+async function mainIsRed(m, head) { // a card failed: does main alone fail right now too? Every failure is compared with it, so a card pays only for what it broke itself
   const st = readState();
-  if (st.red?.sha === m) return { tail: "" };
-  const changed = st.green ? git(ROOT, ["diff", "--name-only", st.green, m], { allowFail: true }) : null;
-  if (changed !== null && !lines(changed).some((f) => !matchAny(f, PROTECTED))) return null;
+  if (st.red?.sha === m && !st.red.again) return { tail: "" };
   const files = gitRaw(ROOT, ["ls-tree", "-r", "-z", "--name-only", m]).split("\0");
   if (!files.some((f) => matchAny(f, testGlobs()))) return null; // no tests on main yet: they came with this card
   out(`  the tests fail: do they fail on ${MAIN} without this card too?`);
-  const p = await glueAt(m), r = p.ok ? await runShell(B.test, GLUE_DIR, { PORT: "4999", CLASS_DESK: "glue" }, cmdTimeout()) : p;
+  const p = await glueAt(m), r = p.ok ? await runTests(st.testMs ? testLimit() : Math.min(cmdTimeout(), Math.max(HANG_MS, 600000))) : p;
   await glueAt(head);
-  if (r.ok) { await withLock((s) => { s.green = m; delete s.red; }); return null; }
+  if (r.ok) { await withLock((s) => { s.green = m; s.testMs = r.ms; delete s.red; }); return null; }
   return r;
 }
-async function waitForMain(id, holder, m, base) { // nobody sends back a card for what somebody else broke
-  const first = await withLock((st) => {
-    const k = st.cards[id], isNew = st.red?.sha !== m;
-    k.status = "folder-wait"; k.red = true; k.wait = `${MAIN} itself fails its tests, with or without this card`;
-    st.red = { sha: m, at: now() };
-    return isNew;
-  });
-  log("glue", "MAIN_RED", { card: id });
+async function waitForMain(id, holder, m, base, hold) { // nobody sends back a card for what somebody else broke
+  const st = readState(), diff = st.green ? git(ROOT, ["diff", "--name-only", st.green, m], { allowFail: true }) : null;
+  const here = diff !== null && lines(diff).every((f) => matchAny(f, PROTECTED)); // main passed these very tests before: then it is not main, it is something on this computer
+  const again = here || !st.green; // and when this class never saw main pass, it may be either: worth another try now and then
+  const first = st.red?.sha !== m, port = /EADDRINUSE\D*(?:[\d.:[\]a-f]*?:)?(\d{2,5})\b/.exec(base.tail || "")?.[1];
+  const what = here ? `the tests fail on ${MAIN} too, which passed them before: something on this computer is in the way${port ? ` (another program holds port ${port}: a server that an agent left running?)` : ""}` : `${MAIN} itself fails its tests, with or without this card`;
+  await hold(what, { kind: "main" }, { red: true });
+  await withLock((s) => { s.red = { sha: m, at: now(), ...(again ? { again } : {}) }; });
+  log("glue", "MAIN_RED", { card: id, ...(here ? { here } : {}) });
   if (first) {
-    news("main-red", { card: id, agent: holder, reason: gist(base.tail) });
-    sendMail("glue", "teacher", `${MAIN} itself fails its tests: card ${id} is not to blame. Something was changed on ${MAIN} by hand. Cards wait until it works again: fix it in your project folder and commit${B.lead ? `, or let the lead (${B.lead}) plan a card for it` : ""}, then press Glue now.\n\n${base.tail}`, id);
+    news("main-red", { card: id, agent: holder, reason: gist(base.tail), ...(here ? { here, port: port || null } : {}) });
+    sendMail("glue", "teacher", here
+      ? `Card ${id} is not to blame: ${what}. Look for a port that is taken, a service that stopped, or a full disk. The class tries again every minute by itself, or press Glue now.\n\n${base.tail}`
+      : `${MAIN} itself fails its tests: card ${id} is not to blame. ${again ? `Either ${MAIN} never passed them, or something on this computer is in the way${port ? ` (another program holds port ${port})` : ""}` : `Something was changed on ${MAIN} by hand`}. Cards wait until it works again: fix it in your project folder and commit${B.lead ? `, or let the lead (${B.lead}) plan a card for it` : ""}. The class then goes on by itself.\n\n${base.tail}`, id);
   }
-  out(`  waits: ${MAIN} itself fails its tests, so card ${id} is not to blame`);
+  out(`  waits: ${here ? what : `${MAIN} itself fails its tests`}, so card ${id} is not to blame`);
+}
+function blocked(st, c, patient = false) { // a card waits for the teacher's folder, or for main: is the reason still there? Asked before any test runs again
+  const b = c.block || (c.red ? { kind: "main" } : {}), soon = (t) => patient && Date.now() - Date.parse(t || 0) < RETRY_MS;
+  if (b.kind === "branch") return git(ROOT, ["symbolic-ref", "--short", "-q", "HEAD"], { allowFail: true }) !== MAIN;
+  if (b.kind === "files") return !!git(ROOT, ["--literal-pathspecs", "status", "--porcelain", "-uall", "--", ...b.files.slice(0, 100)], { allowFail: true });
+  if (b.kind === "lock") return !!gitLock(ROOT) && !freeGitLock(ROOT);
+  if (b.kind === "main") return !!st.red && st.red.sha === git(ROOT, ["rev-parse", MAIN], { allowFail: true }) && (!st.red.again || soon(st.red.at));
+  return soon(b.at);
 }
 // The machine's judgement on the merged result: 1. this card's exam passes  2. the exams of the glued cards still pass  3. this card's exam fails without the card
-async function judge(id, def, m, head, approved) { // → { back: why } the card goes back · { look: why } a person must look · {}
+async function judge(id, def, m, head, approved, watch) { // → { back: why } the card goes back · { look: why } a person must look · {}
   const bench = {}, t = examText(GLUE_DIR, id), shot = path.join(DIR, "shots", `${id}.png`);
-  const ask = (x, o = {}) => fairExam(GLUE_DIR, x, { bench, ...o });
+  const ask = (x, o = {}) => steady(() => fairExam(GLUE_DIR, x, { bench, ...o }), head, watch);
   const without = async (x, setup, run, o) => { await stopApp(bench); await glueAt(m, setup); const r = await run(GLUE_DIR, x, o); await glueAt(head, setup); return r; };
   const wrong = `if the exam itself is wrong, mail ${B.lead ? "the lead" : "the teacher"}`;
   try {
@@ -1104,7 +1273,8 @@ async function judge(id, def, m, head, approved) { // → { back: why } the card
     if (t !== null) {
       const r = await ask(id, { shot }), says = examSays(t) || "";
       out(`  exam: ${says} → ${r.ok ? "✓" : r.cannot ? `? ${r.cannot}` : "✗"}`);
-      if (r.cannot) look = `the machine could not judge it: ${r.cannot}`;
+      if (r.hit) look = `somebody changed ${r.hit.slice(0, 5).join(", ")} in the glue folder while its exam ran, twice`;
+      else if (r.cannot) look = `the machine could not judge it: ${r.cannot}`;
       else if (!r.ok) return { back: `The exam of this card fails on the merged result.\nIt says: ${says}\nWhat happened:\n${r.why}${fs.existsSync(shot) ? `\nThe page at that moment: ${shot}` : ""}\nRun it in your desk before you hand in again:  refresh , then  exam   (the file is .exams/${id}.mjs. You cannot change it: ${wrong}.)` };
     } else if (B.exams && !def.gold) look = `it has no exam on ${MAIN}`;
     const st = readState(), t0 = Date.now(); let kept = 0;
@@ -1128,69 +1298,86 @@ async function judge(id, def, m, head, approved) { // → { back: why } the card
 
 async function land(c) {
   const id = c.id, def = card(id);
+  const say = (fn) => withLock((st) => { if (!ownGlue()) die("this process lost the glue stick (it was silent too long), so its verdict does not count. Whoever holds the stick judges the card again"); return fn(st); });
+  const back = (reason, kind = null) => say((st) => giveBack(st, id, "glue", reason, kind));
+  const hold = (wait, block, more = {}) => say((st) => { Object.assign(st.cards[id], { status: "folder-wait", wait, block: { ...block, at: now() } }, more); });
   out(`glue: card ${id} (${short(def.do, 70)})`);
+  if (c.status === "folder-wait" && blocked(readState(), c)) return out(`  still waits: ${c.wait || "your folder"}`);
   if (git(ROOT, ["symbolic-ref", "--short", "-q", "HEAD"], { allowFail: true }) !== MAIN) {
-    await withLock((st) => { st.cards[id].status = "folder-wait"; st.cards[id].wait = `your folder is not on branch ${MAIN}`; });
+    await hold(`your folder is not on branch ${MAIN}`, { kind: "branch" });
     return out(`  waits: your project folder must be on branch ${MAIN}`);
   }
-  if (!fs.existsSync(path.join(GLUE_DIR, ".git"))) git(ROOT, ["worktree", "add", "--detach", GLUE_DIR, MAIN]);
-  let last = null; // what the tests and the exams said on main as it was a moment ago
+  if (!fs.existsSync(path.join(GLUE_DIR, ".git"))) { git(ROOT, ["worktree", "prune"], { allowFail: true }); git(ROOT, ["worktree", "add", "--detach", GLUE_DIR, MAIN]); }
+  let last = null, moved = null; // what the tests and the exams said on main as it was a moment ago
   for (let attempt = 0; attempt < 10; attempt++) {
     const m = git(ROOT, ["rev-parse", MAIN]);
     const since = last ? lines(git(ROOT, ["diff", "--name-only", last.m, m], { allowFail: true }) ?? "?") : ["?"]; // the lead saves the board and new exams while we test
     const tested = since.every((f) => matchAny(f, PROTECTED)), judgedNow = tested && !since.some((f) => f.startsWith(".exams/"));
-    if (c.red && readState().red?.sha === m) return out(`  still waits: ${MAIN} itself fails its tests, and nobody changed it yet`);
     await glueAt(m, false);
+    if (!BEFORE) keepIgnored();
     if (!gitOk(GLUE_DIR, [...author("glue"), "merge", "--no-ff", "-q", "-m", `glue: card ${id} into ${MAIN} (by ${c.holder})`, c.sha])) {
       gitOk(GLUE_DIR, ["merge", "--abort"]);
-      return withLock((st) => giveBack(st, id, "glue", "It conflicts with the latest main.\nIn your desk run:  refresh  → fix the files marked with <<<<<<< → then  done  (it commits for you)"));
+      return back("It conflicts with the latest main.\nIn your desk run:  refresh  → fix the files marked with <<<<<<< → then  done  (it commits for you)");
     }
     const markers = git(GLUE_DIR, ["grep", "-l", "-E", "^(<<<<<<<|>>>>>>>)( |$)", "HEAD"], { allowFail: true });
-    if (markers) return withLock((st) => giveBack(st, id, "glue", `Conflict markers (<<<<<<<) are still in:\n${markers}`));
+    if (markers) return back(`Conflict markers (<<<<<<<) are still in:\n${markers}`);
     const head = git(GLUE_DIR, ["rev-parse", "HEAD"]); // what is tested and judged below is exactly what reaches main
-    const files = lines(git(GLUE_DIR, ["diff", "--name-only", m, "HEAD"]));
+    const files = lines(git(GLUE_DIR, ["diff", "--name-only", "--no-renames", m, "HEAD"])); // no renames: a file that moved away from a neighbour is a file taken from that neighbour
     const bad = files.filter((f) => !allowed(f, def.role));
-    if (bad.length) return withLock((st) => giveBack(st, id, "glue", `These files are outside badge "${def.role}":\n${bad.join("\n")}`));
+    if (bad.length) return back(`These files are outside badge "${def.role}":\n${bad.join("\n")}`);
     const tt = def.edit_tests ? [] : testsIn(git(GLUE_DIR, ["diff", "--name-status", "-M", m, "HEAD"], { allowFail: true }) || "");
-    if (tt.length) return withLock((st) => giveBack(st, id, "glue", `Tests that are already on ${MAIN} were changed or deleted:\n${tt.map((t) => `${t.file} (${t.how})`).join("\n")}\nPut them back as they are on ${MAIN}; add new test files instead. If the card really must change them, ask ${B.lead ? "the lead" : "the teacher"} for "edit_tests": true.`));
+    if (tt.length) return back(`Tests that are already on ${MAIN} were changed or deleted:\n${tt.map((t) => `${t.file} (${t.how})`).join("\n")}\nPut them back as they are on ${MAIN}; add new test files instead. If the card really must change them, ask ${B.lead ? "the lead" : "the teacher"} for "edit_tests": true.`);
+    const watch = (f) => files.includes(f) || matchAny(f, testGlobs()) || matchAny(f, PROTECTED), look = [];
     const prep = await prepare(GLUE_DIR);
-    if (!prep.ok) return withLock((st) => giveBack(st, id, "glue", `setup failed:\n${prep.tail}`));
+    if (prep.ran) keepIgnored();
+    if (!prep.ok) return back(`setup failed:\n${noGlue(prep.tail)}`);
     if (B.test && !tested) {
       out(`  testing the merged result: ${B.test}`);
-      const r = await runShell(B.test, GLUE_DIR, { PORT: "4999", CLASS_DESK: "glue" }, cmdTimeout());
+      const limit = testLimit(); let r = await steady(runTests, head, watch);
       if (!r.ok) {
-        const base = r.timedOut ? null : await mainIsRed(m, head); // fair blame: a card never goes back for what somebody else broke on main
-        if (base) return waitForMain(id, c.holder, m, base);
-        return withLock((st) => giveBack(st, id, "glue", `Tests failed after merging your card with the latest main:\n${r.tail}`, "tests"));
+        const base = await mainIsRed(m, head); // fair blame: a card never goes back for what somebody else broke, on main or on this computer
+        if (base) return waitForMain(id, c.holder, m, base, hold);
+        if (r.timedOut && testLimit() > limit) r = await steady(runTests, head, watch); // now we know how long they take on main: these tests are slow, they do not hang
       }
+      if (!r.ok) return back(`Tests failed after merging your card with the latest main:\n${r.tail}`, "tests");
+      moved = r.hit || null; last = { ms: r.ms };
     }
-    const j = judgedNow ? last.j : await judge(id, def, m, head, !!c.approved);
-    last = { m, j };
-    if (j.back) return withLock((st) => giveBack(st, id, "glue", j.back, "tests"));
-    if ((def.gold || j.look) && !c.approved) {
-      await withLock((st) => { const k = st.cards[id]; k.status = "gold-wait"; delete k.red; delete k.wait; if (j.look) k.look = j.look; else delete k.look; });
-      log("glue", "GOLD_WAIT", { card: id, ...(j.look ? { look: j.look } : {}) });
-      news("gold", { card: id, agent: c.holder, ...(j.look ? { look: j.look } : {}) });
-      return out(j.look ? `  ⭐ the tests pass, but a person must look: ${j.look}. It waits for the teacher; nothing for you to do: take your next card.` : `  ⭐ gold card: tests pass. It waits for the teacher's approval; nothing for you to do: take your next card.`);
+    if (moved) look.push(`somebody changed ${moved.slice(0, 5).join(", ")} in the glue folder while it was tested, twice`);
+    if (!c.approved) {
+      const how = def.edit_tests ? [] : judgeChanged(m, files), asks = asksIfJudged(m, files);
+      if (how.length) look.push(`it changes how the work is tested: ${how.slice(0, 4).join("; ")}`);
+      if (asks.length) look.push(`its code asks whether it is being judged, so it can behave well only then: ${asks.slice(0, 4).join(", ")}`);
     }
-    const dirty = gitRaw(ROOT, ["status", "--porcelain"]).split("\n").filter((l) => l.length > 3).map((l) => l.slice(3).split(" -> ").pop().replace(/^"|"$/g, ""));
-    const overlap = files.filter((f) => dirty.includes(f));
+    const ms = last?.ms, j = judgedNow ? last.j : await judge(id, def, m, head, !!c.approved, watch);
+    last = { m, j, ms };
+    if (j.back) return back(j.back, "tests");
+    if (j.look) look.push(j.look);
+    if ((def.gold || look.length) && !c.approved) {
+      const why = look.join("; and ");
+      await say((st) => { const k = st.cards[id]; k.status = "gold-wait"; for (const x of ["red", "wait", "block"]) delete k[x]; if (why) k.look = why; else delete k.look; });
+      log("glue", "GOLD_WAIT", { card: id, ...(why ? { look: why } : {}) });
+      news("gold", { card: id, agent: c.holder, ...(why ? { look: why } : {}) });
+      return out(why ? `  ⭐ the tests pass, but a person must look: ${why}. It waits for the teacher; nothing for you to do: take your next card.` : `  ⭐ gold card: tests pass. It waits for the teacher's approval; nothing for you to do: take your next card.`);
+    }
+    const dirty = gitRaw(ROOT, ["--literal-pathspecs", "status", "--porcelain", "-uall", ...(files.length <= 200 ? ["--", ...files] : [])]).split("\n").filter((l) => l.length > 3).map((l) => [l.slice(0, 2), l.slice(3).split(" -> ").pop().replace(/^"|"$/g, "")]);
+    const overlap = dirty.filter(([, f]) => files.includes(f)), yours = overlap.filter(([x]) => x !== "??").map(([, f]) => f), unknown = overlap.filter(([x]) => x === "??").map(([, f]) => f);
     if (overlap.length) {
-      await withLock((st) => { st.cards[id].status = "folder-wait"; st.cards[id].wait = `you have unsaved changes in: ${overlap.join(", ")}`; });
-      log("glue", "FOLDER_WAIT", { card: id, files: overlap });
-      return out(`  waits for your folder: commit or undo your changes in ${overlap.join(", ")}, then run  board`);
+      const list = (a) => a.slice(0, 8).join(", ") + (a.length > 8 ? ` (+${a.length - 8} more)` : "");
+      await hold([yours.length && `you have unsaved changes in: ${list(yours)}`, unknown.length && `these files in your folder are in the way (Git does not know them): ${list(unknown)}`].filter(Boolean).join("; and "), { kind: "files", files: [...yours, ...unknown] });
+      log("glue", "FOLDER_WAIT", { card: id, files: [...yours, ...unknown] });
+      return out(`  waits for your folder: ${[yours.length && `commit or undo your changes in ${list(yours)}`, unknown.length && `move or delete ${list(unknown)}, which Git does not know`].filter(Boolean).join("; and ")}. Then the class goes on by itself (or run  board)`);
     }
     if (!ownGlue()) die("this process lost the glue stick (it was silent too long) — stopping without touching main");
     let glued = false;
     for (let i = 0; i < 6 && !glued; i++) { // another git (an editor, a plan being saved) may hold the teacher's folder for a moment
       if (i) { if (git(ROOT, ["rev-parse", MAIN]) !== m) break; await sleep(250 * i); }
-      glued = gitOk(ROOT, ["merge", "--ff-only", "-q", head]);
+      glued = gitOk(ROOT, ["merge", "--ff-only", "-q", head]) || (freeGitLock(ROOT) && gitOk(ROOT, ["merge", "--ff-only", "-q", head]));
     }
     if (glued) {
       await withLock((st) => {
         const k = st.cards[id];
-        k.status = "landed"; k.landed = head; k.landedAt = now(); for (const x of ["wait", "look", "red"]) delete k[x];
-        st.green = head; delete st.red; // main works: the glue has just tested exactly this commit
+        k.status = "landed"; k.landed = head; k.landedAt = now(); for (const x of ["wait", "look", "red", "block"]) delete k[x];
+        st.green = head; delete st.red; if (ms) st.testMs = ms; // main works: the glue has just tested exactly this commit
         st.tray = st.tray.filter((x) => x !== id);
         if (k.holder !== GLUE_FOR) sendMail("glue", k.holder, `Card ${id} is glued into main. Well done! Run  take  for the next card.`, id); // its own done already said so
       });
@@ -1201,15 +1388,45 @@ async function land(c) {
       return out(`  ✓ card ${id} glued into ${MAIN}`);
     }
     if (git(ROOT, ["rev-parse", MAIN]) !== m) { out("  main moved meanwhile — merging again"); continue; }
-    await withLock((st) => { st.cards[id].status = "folder-wait"; st.cards[id].wait = "your folder blocks the update (untracked files in the way?)"; });
-    return out("  waits: your folder blocks the update (untracked files in the way?). Fix it, then run  board");
+    const lock = gitLock(ROOT);
+    await hold(lock ? "another Git program holds your folder (.git/index.lock)" : "your folder blocks the update (untracked files in the way?)", { kind: lock ? "lock" : "other" });
+    return out(lock ? "  waits: another Git program holds your folder (.git/index.lock). When it ends, the class goes on by itself" : "  waits: your folder blocks the update (untracked files in the way?). Fix it, then run  board");
   }
-  await withLock((st) => { st.cards[id].status = "folder-wait"; st.cards[id].wait = "main kept moving; will retry"; });
+  await hold("main kept moving; will retry", { kind: "other" });
 }
 
-async function startGlueIfFree() {
-  const got = await withLock((st) => st.tray.some((x) => ["tray", "folder-wait"].includes(st.cards[x]?.status)) && tryTakeGlue());
-  if (got) await glue();
+const lastTick = () => { try { return fs.statSync(path.join(F.glue, "tick")).mtimeMs; } catch { try { return fs.statSync(F.glue).mtimeMs; } catch { return 0; } } }; // 0: nobody holds the stick
+async function stickFree() { // free, or its holder died. After a sleep of the computer a living holder looks dead too, so it gets the time for one more tick
+  const t = lastTick(); if (!t) return true;
+  if (Date.now() - t < STALE_MS) return false;
+  await sleep(TICK_MS * 1.3); return lastTick() === t || !lastTick();
+}
+const trayWaits = (st) => st.tray.some((x) => ["tray", "folder-wait"].includes(st.cards[x]?.status));
+let WAKING = false, wokenAt = 0;
+async function wake(by) { // whoever waits looks after the glue: when it died (a closed window, a crash, "kill every node") it starts again, and a card that waited for the teacher's folder goes on when the way is free
+  if (WAKING || Date.now() - wokenAt < WAKE_MS / 2) return;
+  WAKING = true; wokenAt = Date.now();
+  try {
+    const st = readState(); if (!trayWaits(st)) return;
+    const t = lastTick(); if (t && Date.now() - t < STALE_MS) return; // someone glues
+    const due = st.tray.filter((x) => { const c = st.cards[x]; return c?.status === "tray" ? Date.now() - Date.parse(c.handedIn || 0) > WAKE_MS : c?.status === "folder-wait" && !blocked(st, c, true); }); // a card handed in just now: its own done starts the glue
+    if (!due.length || !(await stickFree())) return;
+    const go = await withLock((s) => { // one waker at a time, and ever more slowly when it does not help
+      const key = s.tray.map((x) => `${x}@${s.cards[x]?.rev}`).join(" "), n = s.woken?.key === key ? s.woken.n : 0;
+      if (n && Date.now() - Date.parse(s.woken.at) < Math.min(300000, WAKE_MS * 2 ** n)) return false;
+      s.woken = { key, n: n + 1, at: now() }; return true;
+    });
+    if (go) { log("glue", "WOKEN", { by, cards: due }); spawnGlue(by); }
+  } catch (e) { if (!(e instanceof Stop)) try { log("glue", "WAKE_FAILED", { why: short(e.message, 200) }); } catch {} } finally { WAKING = false; }
+}
+async function startGlueIfFree(by = null) { // by: the agent whose own done waits for this
+  if (!trayWaits(readState()) || !(await stickFree())) return false;
+  if (!same(SCRIPT, guard())) { // we are the copy in a desk: the project's own copy does the judging
+    await new Promise((end) => spawn(process.execPath, [guard(), "glue", ...(by ? ["--for", by] : [])], { cwd: ROOT, stdio: ["ignore", "inherit", "inherit"], windowsHide: true }).on("close", end).on("error", end));
+    return true;
+  }
+  const got = await withLock((st) => trayWaits(st) && tryTakeGlue());
+  if (got) { GLUE_FOR = by; try { await glue(); } finally { GLUE_FOR = null; } }
   return got;
 }
 
@@ -1328,7 +1545,7 @@ function newsLine(e) {
     refused: () => `⚠ ${e.agent} tried to hand in card ${e.card} with files outside badge "${e.role}": ${files}\n      → if the card needs them, give badge "${e.role}" those files or split the card (plan); if not, mail ${e.agent}.`,
     idle: () => `${e.agent} has waited ${e.minutes} min for a card: ${e.why}\n      → add or reshape cards it may take (plan), or let it take more badges.`,
     gold: () => e.look ? `⭐ card ${e.card} (by ${e.agent}) passed the tests, but a person must look at it: ${e.look}.\n      → ${/proves nothing/.test(e.look) ? `another card already did what its exam asks. Read its diff (board ${e.card}); for the next cards, make each exam check what only that card adds.` : `review it with  board ${e.card}`}  Mail the teacher how to try it. Only the teacher approves.` : `⭐ card ${e.card} (by ${e.agent}) passed the tests and waits for the teacher.\n      → review it with  board ${e.card}  and mail teacher your advice. Only the teacher approves.${B.cards.find((c) => c.id === e.card)?.try ? `\n      The teacher will try it like this: ${B.cards.find((c) => c.id === e.card).try} — check that this really works before you advise approval.` : `\n      It has no "try": tell the teacher how to try it the way a person will use it (plan edit ${e.card} --try "...").`}`,
-    "main-red": () => `⚠ ${MAIN} itself fails its tests, with or without card ${e.card} (${e.agent}), so that card waits and nobody is blamed: ${e.reason}\n      → somebody changed ${MAIN} by hand. Plan one card that repairs it (it is glued as soon as the tests pass), or mail the teacher.`,
+    "main-red": () => e.here ? `⚠ the tests fail on ${MAIN} too, which passed them before: something on this computer is in the way${e.port ? ` (another program holds port ${e.port})` : ""}. Card ${e.card} (${e.agent}) waits and nobody is blamed: ${e.reason}\n      → no plan repairs this. Does a server of some desk still run? Ask the agents (mail all). The class tries again every minute.` : `⚠ ${MAIN} itself fails its tests, with or without card ${e.card} (${e.agent}), so that card waits and nobody is blamed: ${e.reason}\n      → somebody changed ${MAIN} by hand. Plan one card that repairs it (it is glued as soon as the tests pass), or mail the teacher.`,
     "exam-red": () => `⚠ the exam of card ${e.card}, which is glued, fails on ${MAIN} itself: ${e.reason}\n      → plan a card that repairs it. If the behaviour changed on purpose, change or delete .exams/${e.card}.mjs in your desk and run  exam.`,
     "teacher-no": () => `the teacher sent card ${e.card} back to ${e.agent}: ${e.reason}`,
     stage: () => `✓ stage ${e.stage} is glued.${e.next ? ` Stage ${e.next} starts: card(s) ${e.cards.join(", ")}.` : " No higher stage is left."}`,
@@ -1660,7 +1877,7 @@ const cmds = {
       while (Date.now() < until) {
         if (Date.now() - lastHeld > 60000) { lastHeld = Date.now(); await checkHeld(); }
         if (leadHasNews(name)) break;
-        await withLock((st) => { st.seen[name] = now(); }); await sleep(3000); reloadBoard();
+        await withLock((st) => { st.seen[name] = now(); }); await wake(name); await sleep(3000); reloadBoard();
       }
       if (leadHasNews(name)) out("…news arrived:");
     }
@@ -1718,6 +1935,7 @@ const cmds = {
     const { name } = me();
     cliBeat(name);
     if (isLead(name)) die(`You are the lead: you plan the board and watch the class; you take no cards.\nRun  lead --wait 9  to wait for news (it costs nothing while it waits).`);
+    await wake(name);
     const desk = deskDir(name), start = Date.now(), until = OPT.wait ? start + clamp(OPT.wait === true ? WAIT_MIN : OPT.wait, 0, 240) * 60000 : 0;
     let said = false, told = false;
     const waitHere = async () => { // wait inside this one command, so a waiting agent spends no tokens
@@ -1726,6 +1944,7 @@ const cmds = {
         if (!told && Date.now() - start >= IDLE_MS && !gated(readState())) { told = true; news("idle", { agent: name, minutes: Math.round((Date.now() - start) / 60000), why: idleWhy(readState(), name) }); }
         await withLock((st) => { st.seen[name] = now(); });
         cliBeat(name, { waiting: true });
+        await wake(name);
         await sleep(5000);
         reloadBoard();
       }
@@ -1734,8 +1953,14 @@ const cmds = {
     if (until) await waitHere();
     const st0 = readState();
     const inHand = holding(st0, name, ["doing"]);
-    if (inHand) { await withLock((st) => { st.seen[name] = now(); }); return showCard(inHand[0], name, desk, st0); }
+    if (inHand) {
+      await withLock((st) => { st.seen[name] = now(); });
+      ensureDesk(desk, name); freeGitLock(desk); comeHome(desk, inHand[0]); // a take that was cut off is finished here
+      const p = await prepare(desk); if (!p.ok) out(`  ⚠ setup failed in your desk:\n${p.tail}`);
+      return showCard(inHand[0], name, desk, st0);
+    }
     const back = holding(st0, name, ["returned"]);
+    if (back) comeHome(desk, back[0]);
     if (fs.existsSync(path.join(desk, ".git")) && isDirty(desk) && !(back && onBranch(desk, back[0])))
       die(`You have unsaved work in your desk (${desk}).\nHand it in with  done, or throw it away yourself (git restore . && git clean -fd) — then  take.`);
     const choose = () => withLock((st) => {
@@ -1794,8 +2019,10 @@ const cmds = {
     const { name } = me();
     cliBeat(name);
     const desk = deskDir(name);
+    freeGitLock(desk);
     let e = holding(readState(), name, ["doing"]);
     const back = !e && holding(readState(), name, ["returned"]);
+    if (e || back) comeHome(desk, (e || back)[0]);
     if (back && onBranch(desk, back[0])) { // it came back and you fixed it right here: no need to take it first
       await withLock((st) => { const k = st.cards[back[0]]; if (k && k.holder === name && k.status === "returned") k.status = "doing"; });
       e = holding(readState(), name, ["doing"]);
@@ -1809,7 +2036,7 @@ const cmds = {
       if (left.length) die(`Conflict markers (<<<<<<< or >>>>>>>) are still in:\n  ${left.join("\n  ")}\nKeep the right parts, delete the marker lines, then run  done  again.`);
       git(desk, [...author(name), "commit", "-q", "--no-edit"]);
     }
-    const files = uniq([...lines(git(desk, ["diff", "--name-only", `${MAIN}...HEAD`])), ...lines(git(desk, ["diff", "--cached", "--name-only"]))]);
+    const files = uniq([...lines(git(desk, ["diff", "--name-only", "--no-renames", `${MAIN}...HEAD`])), ...lines(git(desk, ["diff", "--cached", "--name-only", "--no-renames"]))]); // no renames: moving a neighbour's file here takes it away there
     if (!files.length) die("Nothing to hand in: your desk has no changes compared to main.");
     const bad = files.filter((f) => !allowed(f, role));
     if (bad.length) { log(name, "REFUSED", { card: id, files: bad }); news("refused", { card: id, agent: name, role, files: bad.slice(0, 20) }); die(`These files are outside badge "${role}" of card ${id}:\n  ${bad.join("\n  ")}\nUndo them in your desk (or ask the teacher by  mail teacher "..."), then run  done  again.`); }
@@ -1820,19 +2047,18 @@ const cmds = {
     }
     if (isDirty(desk)) git(desk, [...author(name), "commit", "-q", "-m", `card ${id}: ${short(POS[0] || def.do)}`, ...(POS[0] && POS[0].length > 72 ? ["-m", POS[0]] : [])]);
     const sha = git(desk, ["rev-parse", "HEAD"]);
-    const got = await withLock((st) => {
+    await withLock((st) => {
       const c = st.cards[id];
       if (!c || c.holder !== name || c.status !== "doing") die("Your card changed meanwhile (did the teacher give it to someone else?)");
       Object.assign(c, { status: "tray", sha, note: POS[0] || "", rev: (c.rev || 0) + 1, handedIn: now() });
-      delete c.reason; delete c.wait;
+      for (const x of ["reason", "wait", "block"]) delete c[x];
       if (!st.tray.includes(id)) st.tray.push(id);
       st.seen[name] = now();
-      return BG_GLUE ? false : tryTakeGlue();
     });
     log(name, "DONE", { card: id, sha, files });
     out(`Card ${id} is in the tray (${files.length} file(s), commit ${sha.slice(0, 8)}).`);
     if (BG_GLUE) { spawnGlue(name); out("The glue has started in the background: it merges your card with the latest main and runs the tests."); }
-    else if (got) { out("You got the glue stick — gluing now."); GLUE_FOR = name; try { await glue(); } finally { GLUE_FOR = null; } }
+    else if (await stickFree()) { out("You got the glue stick — gluing now."); if (!(await startGlueIfFree(name))) out("Someone was faster; your card will be glued in turn. Check  mail  for the result."); }
     else out("Someone holds the glue stick; your card will be glued in turn. Check  mail  for the result.");
   },
 
@@ -2045,8 +2271,10 @@ const cmds = {
   },
 
   async glue() {
-    if (!(await startGlueIfFree())) out("Nothing to glue right now (the tray is empty, or someone holds the glue stick).");
+    if (!(await startGlueIfFree(typeof OPT.for === "string" ? OPT.for : null))) out(OPT.for ? "Someone was faster; your card will be glued in turn. Check  mail  for the result." : "Nothing to glue right now (the tray is empty, or someone holds the glue stick).");
   },
+
+  async _wake() { await wake("teacher"); }, // internal: the Teacher's Desk looks after the glue too, also when no agent waits
 
   async a2a() { // the classroom's A2A face: a server, keys for outside agents that call in, peers your agents may call
     teacherOnly("a2a");
@@ -2118,6 +2346,10 @@ function showCard(id, name, desk, st) {
   out("  When finished:  done \"what you did\"");
 }
 
+function hiddenText(range) { // a .gitattributes can make Git say "Binary files differ" for plain text, and then nobody can read what changed: these files are shown anyway
+  const files = lines(git(ROOT, ["diff", "--numstat", "--no-renames", range], { allowFail: true }) || "").filter((l) => l.startsWith("-\t-\t")).map((l) => l.slice(4)), head = range.split("...").pop();
+  return files.filter((f) => { try { return !execFileSync("git", ["cat-file", "blob", `${head}:${f}`], { cwd: ROOT, stdio: ["ignore", "pipe", "ignore"], maxBuffer: 5e6, timeout: GIT_TIMEOUT_MS }).subarray(0, 8000).includes(0); } catch { return false; } });
+}
 function boardCard(id) {
   const def = card(id), s = readState().cards[id];
   out(`Card ${id} [${def.role}]${def.gold ? " ⭐ gold" : ""}: ${def.do || ""}`);
@@ -2126,9 +2358,10 @@ function boardCard(id) {
   if (says !== null) out(`  exam: ${examSays(says) || ""}   (.exams/${id}.mjs)${fs.existsSync(shot) ? `\n  the page at the end of its exam: ${shot}` : ""}`);
   else if (B.exams && !def.gold && s?.status !== "landed") out(`  exam: none yet (.exams/${id}.mjs)`);
   if (!s?.sha) return out("  (not handed in yet)");
-  const base = s.status === "landed" ? `${s.landed}^1` : MAIN;
-  out(`\n${git(ROOT, ["diff", "--stat", `${base}...${s.status === "landed" ? s.landed : s.sha}`])}\n`);
-  out(git(ROOT, ["diff", `${base}...${s.status === "landed" ? s.landed : s.sha}`]));
+  const range = s.status === "landed" ? `${s.landed}^1...${s.landed}` : `${MAIN}...${s.sha}`, hid = hiddenText(range);
+  out(`\n${git(ROOT, ["diff", "--stat", range])}\n`);
+  out(git(ROOT, ["diff", range]));
+  if (hid.length) out(`\n⚠ A .gitattributes of this project hides the changes in ${hid.join(", ")}. Here they are:\n${git(ROOT, ["diff", "--text", range, "--", ...hid])}`);
 }
 
 // ------------------------------------------------------------------ A2A: the classroom speaks Agent2Agent (1.0, and 0.3 for older clients)
@@ -2625,6 +2858,7 @@ async function mcpServer() {
   async function waitWhile(ctl, cond, until, what, everyMinute = null) { // poll the state; stop early when cancelled; tell the client we are alive
     const start = Date.now(); let lastProgress = start, lastMinute = 0;
     while (Date.now() < until && !ctl.cancelled) {
+      wake(ident.name).catch(() => {});
       if (everyMinute && Date.now() - lastMinute > 60000) { lastMinute = Date.now(); try { await everyMinute(); } catch {} }
       if (!cond()) break;
       if (ctl.progressToken !== undefined && Date.now() - lastProgress >= 15000) {
@@ -2802,7 +3036,10 @@ async function mcpServer() {
 }
 
 // ------------------------------------------------------------------ main
-try {
+if (CMD === "_exam") await examFile(path.resolve(POS[0]));
+else try {
+  const [, ...by] = (process.env.CLASS_RUN || "").split(" "); // a test or an exam started us
+  if (by.length && DIR && same(by.join(" "), DIR) && cmds[CMD]) die(`"${CMD}" was started by a test or an exam of this very class. The work that is being judged gives no commands to the class.`);
   if (!cmds[CMD]) {
     const src = fs.readFileSync(SCRIPT, "utf8").split("\n");
     const end = src.findIndex((l, i) => i > 0 && !l.startsWith("//"));
