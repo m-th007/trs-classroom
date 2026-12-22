@@ -4,4 +4,4 @@ alwaysApply: true
 ---
 This folder is a desk in a TRS Classroom project. Before any work, read `AGENTS.md` and `skills/classroom/SKILL.md` and follow them.
 When the human says "connect" (or «اتصل»): run  `node class.mjs connect --tool cursor`  in a terminal here, then do exactly what it prints.
-Your name is in the `.classname` file in this folder. The commands (`node class.mjs take --wait 9`, `done "note"`, `mail`) are all you need.
+Your name is in the `.classname` file in this folder. The commands (`node class.mjs take --wait 9`, `exam`, `done "note"`, `mail`) are all you need.

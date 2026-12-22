@@ -1,5 +1,5 @@
 // The card drawer: one card with its actions, its changes (diff) and its history. Opened from the board, the map and the activity page.
-import { h, icon, replace, clear, GET, POST, toast, fail, ago, stamp, clock, dur, list, plural, shortSha, badgeColor, copyButton, minsSince } from "./lib.js";
+import { h, icon, replace, clear, GET, POST, toast, fail, dialog, ago, stamp, clock, dur, list, plural, shortSha, badgeColor, copyButton, minsSince } from "./lib.js";
 import { cardById, statusLine, STATUS_WORDS, folderAdvice, agentsWearing, sentence, eventTone } from "./model.js";
 import { composeMail } from "./activity.js";
 
@@ -46,9 +46,10 @@ function render(app, fresh) {
   D.el.style.setProperty("--badge", color);
   const scrollTop = D.el.querySelector(".drawer-body")?.scrollTop || 0;
   const body = h("div", { class: "drawer-body" },
-    h("div", { class: ["d-status", `st-${c.status}`] }, h("span", { class: "pill" }, STATUS_WORDS[c.status] || c.status), statusLine(c, S) !== STATUS_WORDS[c.status] ? h("span", { class: "d-line" }, statusLine(c, S)) : null),
+    h("div", { class: ["d-status", `st-${c.status}`] }, h("span", { class: "pill" }, c.noExam && c.status === "ready" ? "Waits for its exam" : c.red ? "Not to blame" : STATUS_WORDS[c.status] || c.status), statusLine(c, S) !== STATUS_WORDS[c.status] && !(c.noExam && c.status === "ready") ? h("span", { class: "d-line" }, statusLine(c, S)) : null),
     h("p", { class: "d-task" }, c.do || h("em", {}, "This card has no description yet.")),
     actions(app, c),
+    c.status === "gold-wait" ? null : examView(app, c), // while the card waits for you, it is part of the decision above
     facts(app, c),
     D.diffSection ||= h("section", { class: "d-changes", "aria-labelledby": "d-changes-h" }),
     history(app, c));
@@ -67,34 +68,70 @@ function head(app, c) {
     h("button", { type: "button", class: "icon-btn drawer-close", "aria-label": "Close the card", onclick: close }, icon("x")));
 }
 
+// ------------------------------------------------------------------ the exam: what the machine checked, and the page it saw
+function examView(app, c) {
+  if (!c.exam && !(c.noExam && c.status === "sleeping")) return null; // a ready card without an exam says so in its actions
+  if (c.noExam) return h("section", { class: "d-exam" }, h("h3", {}, "Exam"), h("p", { class: "hint" }, `None yet, so nobody can take this card. ${app.S.lead ? `${app.S.lead.name}, the lead, writes` : "You write"} .exams/${c.id}.mjs before the work starts: without the card it must fail, with the card it must pass.`));
+  const failed = c.status === "returned" || c.status === "lead-wait" ? /^The exam of this card fails/.test(c.reason || "") : false;
+  const [tone, mark, words] = c.status === "gold-wait" && /could not judge/.test(c.look || "") ? ["gold", "eye", "This computer could not run it, so you judge."]
+    : c.status === "gold-wait" && c.look ? ["gold", "eye", "It passed, but it passes without this card too."]
+    : c.status === "gold-wait" ? ["glue", "check", "The machine tried it on the result: it passed. Without this card it fails."]
+    : c.status === "landed" ? ["glue", "check", "It passed, and it is tried again with every later card."]
+    : failed ? ["red", "x", "It failed: the reason is above."]
+    : c.status === "returned" && /^Your card breaks something/.test(c.reason || "") ? ["glue", "check", "This card's own exam passed. It broke the exam of another card: the reason is above."]
+    : ["tray", "folder-wait"].includes(c.status) ? ["ink", "dot", "The glue tries it before the card reaches main."] : ["ink", "dot", "It fails now. The card is glued only when it passes."];
+  const pic = h("div", { class: "exam-pic", hidden: true }), code = h("pre", { class: "exam-code", dir: "ltr" }, "Loading…");
+  const key = `${c.id}:${c.shot || ""}:${c.exam}`;
+  const show = (d) => {
+    code.textContent = d.text || "The exam is no longer there.";
+    if (!d.shot || !["gold-wait", "landed", "returned", "lead-wait"].includes(c.status)) return;
+    const img = () => h("img", { src: d.shot, alt: `The page at the end of the exam of card ${c.id}`, loading: "lazy" });
+    replace(pic, h("button", { type: "button", class: "exam-shot", title: "See it larger", onclick: () => dialog({ title: `Card ${c.id}: the page at the end of its exam`, wide: true, body: img() }) }, img()), h("p", { class: "hint" }, "The page at the end of the exam"));
+    pic.hidden = false;
+  };
+  if (D.exam?.key === key) show(D.exam.data);
+  else GET(`/api/exam?card=${encodeURIComponent(c.id)}`).then((data) => { if (!D || D.id !== c.id) return; D.exam = { key, data }; show(data); }).catch((e) => { code.textContent = e.message; });
+  return h("section", { class: ["d-exam", `tone-${tone}`] },
+    h("h3", {}, "Exam"),
+    h("p", { class: "exam-says" }, icon(mark, { size: 18 }), h("span", { dir: "auto" }, c.exam)),
+    h("p", { class: "hint" }, words), pic,
+    h("details", { "data-key": "exam-code", open: !!D.examOpen, ontoggle: (e) => { if (D) D.examOpen = e.currentTarget.open; } }, h("summary", {}, "How the machine checks it"), code));
+}
+function sendBack(app, c) { // the button, and the row that asks what must change
+  const reason = h("textarea", { class: "input", rows: 3, placeholder: "What must change? The agent reads this.", "aria-label": "What must change", "data-key": "send-back" });
+  const row = h("div", { class: "send-back", hidden: !D.sendBack },
+    reason,
+    h("div", { class: "row-actions" },
+      h("button", { type: "button", class: "btn ghost small", onclick: () => { D.sendBack = false; row.hidden = true; } }, "Cancel"),
+      h("button", { type: "button", class: "btn danger small", onclick: async (e) => {
+        const why = reason.value.trim(), btn = e.currentTarget;
+        if (!why) { reason.focus(); toast("Write what must change first.", { kind: "error" }); return; }
+        btn.disabled = true;
+        const r = await app.run(POST("/api/no", { card: c.id, reason: why }), { ok: `Card ${c.id} went back to ${c.holder}.` });
+        if (!r) btn.disabled = false; else D && (D.sendBack = false);
+      } }, "Send back")));
+  return { row, button: h("button", { type: "button", class: "btn ghost", onclick: () => { D.sendBack = true; row.hidden = false; reason.focus(); } }, icon("back", { size: 16 }), "Send back") };
+}
+
 // ------------------------------------------------------------------ what you can do with the card now
 function actions(app, c) {
   const S = app.S, box = h("section", { class: "d-actions", "aria-label": "Actions" });
   const editLink = h("a", { class: "btn ghost small", href: `#/editor/cards?card=${encodeURIComponent(c.id)}`, onclick: () => close() }, "Edit in the editor");
   if (c.status === "gold-wait") {
-    const reason = h("textarea", { class: "input", rows: 3, placeholder: "What must change? The agent reads this.", "aria-label": "What must change" });
-    const sendRow = h("div", { class: "send-back", hidden: !D.sendBack },
-      reason,
-      h("div", { class: "row-actions" },
-        h("button", { type: "button", class: "btn ghost small", onclick: () => { D.sendBack = false; sendRow.hidden = true; } }, "Cancel"),
-        h("button", { type: "button", class: "btn danger small", onclick: async (e) => {
-          const why = reason.value.trim();
-          if (!why) { reason.focus(); toast("Write what must change first.", { kind: "error" }); return; }
-          e.currentTarget.disabled = true;
-          const r = await app.run(POST("/api/no", { card: c.id, reason: why }), { ok: `Card ${c.id} went back to ${c.holder}.` });
-          if (!r) e.currentTarget.disabled = false; else D && (D.sendBack = false);
-        } }, "Send back")));
-    box.append(
-      h("p", {}, "The tests pass on the latest main. Look at the changes below, then decide."),
+    const back = sendBack(app, c);
+    box.append(...[
+      c.look ? h("div", { class: "note gold" }, icon("eye", { size: 16 }), h("p", {}, h("strong", {}, "Why a person must look: "), `${c.look}.`)) : h("p", {}, "The tests pass on the latest main. Look at the result, then decide."),
+      examView(app, c),
       h("div", { class: c.try ? "note glue" : "note gold" }, icon(c.try ? "eye" : "alert", { size: 16 }), h("p", {}, c.try
         ? [h("strong", {}, "Try it yourself first: "), c.try]
-        : [h("strong", {}, "Try it the way a person will use it before you approve "), "(open the page, run the app…): passing tests do not show that. Next time give gold cards a \"How you try it\" line in the editor."])),
+        : [h("strong", {}, "Try it the way a person will use it before you approve "), "(open the page, run the app…): passing tests do not show that.", c.gold ? " Next time give gold cards a \"How you try it\" line in the editor." : ""])),
       h("div", { class: "row-actions" },
         h("button", { type: "button", class: "btn primary", onclick: async (e) => { e.currentTarget.disabled = true; await app.run(POST("/api/ok", { card: c.id })); } }, icon("check", { size: 16 }), "Approve and glue"),
-        h("button", { type: "button", class: "btn ghost", onclick: () => { D.sendBack = true; sendRow.hidden = false; reason.focus(); } }, icon("back", { size: 16 }), "Send back")),
-      sendRow);
+        back.button),
+      back.row].filter(Boolean));
   } else if (c.status === "folder-wait") {
-    box.append(h("p", {}, folderAdvice(c, S)), h("div", { class: "row-actions" }, glueButton(app), editLink));
+    const back = c.red ? sendBack(app, c) : null; // the card that was meant to repair main can go back to its agent
+    box.append(...[h("p", {}, folderAdvice(c, S)), h("div", { class: "row-actions" }, glueButton(app), back?.button, editLink), back?.row].filter(Boolean));
   } else if (c.status === "tray") {
     box.append(h("p", {}, S.glue.held ? "The glue is working through the tray. It merges each card with the latest main and runs the tests." : "The card waits for the glue. If nothing happens, start it yourself."),
       h("div", { class: "row-actions" }, S.glue.held ? null : glueButton(app), editLink));
@@ -114,12 +151,12 @@ function actions(app, c) {
   } else if (c.status === "lead-wait") {
     box.append(...[
       c.reason ? whyBack(c.reason) : null,
-      h("p", {}, `Its tests failed ${c.fails || 2} times, so it is parked for ${S.board?.lead ? `the lead (${S.board.lead})` : "you"} instead of going back again. Change the card — clarify what it says, give it another badge or agent, or cancel it and add smaller cards. A changed card starts again for any free agent; the earlier work stays on a branch for it.`),
+      h("p", {}, `Its tests failed ${c.fails || 2} times, so it is parked for ${S.board?.lead ? `the lead (${S.board.lead})` : "you"} instead of going back again. Change the card — clarify what it says, give it another badge or agent, repair its exam if the exam is what is wrong, or cancel it and add smaller cards. A changed card starts again for any free agent; the earlier work stays on a branch for it.`),
       h("div", { class: "row-actions" }, h("a", { class: "btn primary small", href: `#/editor/cards?card=${encodeURIComponent(c.id)}`, onclick: () => close() }, "Change it in the editor"),
         c.holder ? h("button", { type: "button", class: "btn ghost small", onclick: () => composeMail(app, c.holder, `About card ${c.id}: `) }, icon("mail", { size: 14 }), `Mail ${c.holder}`) : null)].filter(Boolean));
   } else if (c.status === "ready") {
     const wearers = c.agent ? agentsWearing(S, c.role).filter((a) => a.name === c.agent) : agentsWearing(S, c.role);
-    box.append(h("p", {}, c.badgeWorn ? `It waits for the ${c.role} badge: ${c.badgeWorn.holder} wears it for card ${c.badgeWorn.card}. One badge is worn by one agent at a time, so the two never change the same files.`
+    box.append(h("p", {}, c.noExam ? `It has no judge yet, so nobody can take it. ${S.lead ? `${S.lead.name} is told to write its exam.` : `Write .exams/${c.id}.mjs in your project folder, then run  node class.mjs exam  there.`} Or make it gold in the editor: then you judge it yourself.` : c.badgeWorn ? `It waits for the ${c.role} badge: ${c.badgeWorn.holder} wears it for card ${c.badgeWorn.card}. One badge is worn by one agent at a time, so the two never change the same files.`
       : c.agent ? `It is kept for ${c.agent}: it goes to ${c.agent} when ${c.agent} calls take.` : wearers.length ? `The first free agent that calls take gets it: ${list(wearers.map((a) => a.name), "or")}.` : `No agent may take ${c.role} cards yet.`),
       h("div", { class: "row-actions" }, wearers.length ? null : h("a", { class: "btn primary small", href: "#/desks", onclick: () => close() }, "Add an agent"), editLink));
   } else if (c.status === "sleeping") {

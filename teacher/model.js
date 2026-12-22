@@ -25,6 +25,7 @@ export function statusLine(c, S, { short = false } = {}) {
   if (short && c.status === "returned") return "Sent back";
   switch (c.status) {
     case "ready": {
+      if (c.noExam) return short ? "Waits for its exam" : `Waits for its exam: ${S.lead ? `${S.lead.name}, the lead, writes it` : "you write it"}`;
       if (c.badgeWorn) return short ? `Waits for the ${c.role} badge` : `Ready, waits for the ${c.role} badge (${c.badgeWorn.holder} wears it for card ${c.badgeWorn.card})`;
       if (c.agent) return `Ready for ${c.agent}`;
       const wearers = agentsWearing(S, c.role);
@@ -41,8 +42,8 @@ export function statusLine(c, S, { short = false } = {}) {
       const pos = (S.tray || []).filter((x) => cardById(S, x)?.status === "tray").indexOf(c.id);
       return pos > 0 ? `Waits for the glue (${ordinal(pos + 1)} in line)` : "Waits for the glue";
     }
-    case "gold-wait": return "Waits for your approval";
-    case "folder-wait": return "Waits for your folder";
+    case "gold-wait": return c.look && !short ? "Waits for your eyes: the machine could not decide" : "Waits for your approval";
+    case "folder-wait": return c.red ? `Waits until ${S.project?.main || "main"} works again` : "Waits for your folder";
     case "landed": return `Glued as ${shortSha(c.landed)}`;
     default: return c.status;
   }
@@ -57,6 +58,7 @@ export const STATUS_WORDS = {
 // a folder-wait reason in plain words, with what to do about it
 export function folderAdvice(c, S) {
   const w = c.wait || "";
+  if (c.red) return `${S.project?.main || "main"} itself fails its tests, with or without this card, so the card is not to blame. Something was changed on it by hand. ${S.lead ? `Fix it and commit, or let ${S.lead.name} plan a card for it` : "Fix it and commit"}; then press Glue now.`;
   if (/not on branch/.test(w)) return `Your project folder is not on branch ${S.project?.main}. Switch it back, then press Glue now.`;
   const m = /unsaved changes in: (.*)$/.exec(w);
   if (m) return `You have unsaved changes in ${m[1]}. Commit them or undo them, then press Glue now.`;
@@ -73,10 +75,16 @@ export function needsYou(S) {
     text: S.boardError ? "board.json cannot be read, so every agent is stopped." : `board.json has ${plural(S.check.errors.length, "problem")}, so agents are refused until you fix ${S.check.errors.length === 1 ? "it" : "them"}.`, action: "editor" });
   if (S.project?.branch && S.project.branch !== S.project.main) items.push({ kind: "branch", key: "branch", icon: "branch", tone: "gold",
     text: `Your project folder is on branch ${S.project.branch}. The glue only updates ${S.project.main}, so switch your folder back to ${S.project.main}.` });
-  for (const c of S.cards.filter((x) => x.status === "gold-wait")) items.push({ kind: "gold", key: `gold:${c.id}`, card: c.id, icon: "star", tone: "gold",
+  for (const c of S.cards.filter((x) => x.status === "gold-wait" && x.look)) items.push({ kind: "gold", key: `look:${c.id}`, card: c.id, icon: "eye", tone: "gold",
+    text: `Card ${c.id} passed its tests, but a person must look at it: ${c.look}.${c.try ? ` Try it: ${c.try}` : ""}`, sub: c.do });
+  for (const c of S.cards.filter((x) => x.status === "gold-wait" && !x.look)) items.push({ kind: "gold", key: `gold:${c.id}`, card: c.id, icon: "star", tone: "gold",
     text: `Card ${c.id} passed its tests and waits for your approval.${c.try ? ` Try it first: ${c.try}` : " Try it the way a person will use it before you approve: passing tests do not show that."}`, sub: c.do });
   for (const c of S.cards.filter((x) => x.status === "folder-wait")) items.push({ kind: "folder", key: `folder:${c.id}`, card: c.id, icon: "folder", tone: "gold",
-    text: `Card ${c.id} is ready to glue, but waits for your folder.`, sub: folderAdvice(c, S) });
+    text: c.red ? `Card ${c.id} waits: ${S.project?.main || "main"} itself fails its tests.` : `Card ${c.id} is ready to glue, but waits for your folder.`, sub: folderAdvice(c, S) });
+  const boss = S.lead && S.agents.find((a) => a.name === S.lead.name), away = !S.lead || !boss || ["never", "offline"].includes(boss.connection.state);
+  const bare = away ? S.cards.filter((x) => x.noExam && x.status === "ready") : []; // a connected lead writes the exams by itself
+  if (bare.length) items.push({ kind: "exam", key: "exam", card: bare[0].id, icon: "check", tone: "ink", text: `${bare.length > 1 ? "Cards" : "Card"} ${list(bare.map((c) => c.id))} ${bare.length > 1 ? "wait" : "waits"} for an exam, so nobody can take ${bare.length > 1 ? "them" : "it"}${S.lead ? `, and ${S.lead.name}, the lead who writes it, is not connected` : ""}.`,
+    sub: S.lead ? `Open ${S.lead.name} in its tool and say connect. Or make the card gold: then you judge it yourself.` : `Write .exams/${bare[0].id}.mjs in your project folder, then run  node class.mjs exam  there. Or make the card gold: then you judge it yourself.` });
   const setupMail = S.mail.inbox.filter((m) => /Run this in your project folder/.test(m.text));
   for (const m of setupMail) items.push({ kind: "setup", key: `setup:${m.file}`, icon: "terminal", tone: "ink", text: m.text.replace(/\s+/g, " "), file: m.file });
   const otherMail = S.mail.inbox.length - setupMail.length;
@@ -99,7 +107,10 @@ export function sentence(e) {
     case "TAKE": return `${who} took ${card}`;
     case "DONE": return `${who} handed in ${card}${Array.isArray(e.files) ? ` (${plural(e.files.length, "file")})` : ""}`;
     case "RETURNED": { const r = String(e.reason || "").replace(/^The teacher said no:?$/, "").replace(/:\s*$/, ""); return `${who} sent ${card} back${r ? `: ${r}` : ""}`; }
-    case "GOLD_WAIT": return `${card[0].toUpperCase()}${card.slice(1)} passed its tests and waits for your approval`;
+    case "GOLD_WAIT": return `${card[0].toUpperCase()}${card.slice(1)} passed its tests and waits for ${e.look ? `your eyes: ${e.look}` : "your approval"}`;
+    case "EXAM": return `${who} ${[e.cards?.length && `wrote the exam of ${list(e.cards.map((x) => `card ${x}`))}`, e.removed?.length && `removed the exam of ${list(e.removed.map((x) => `card ${x}`))}`].filter(Boolean).join(" and ")}`;
+    case "MAIN_RED": return `${card[0].toUpperCase()}${card.slice(1)} waits: main itself fails its tests, so the card is not to blame`;
+    case "EXAM_RED": return `The exam of ${card}, which is glued, fails on main itself`;
     case "FOLDER_WAIT": return `${card[0].toUpperCase()}${card.slice(1)} waits for your folder${Array.isArray(e.files) ? ` (${e.files.join(", ")})` : ""}`;
     case "LANDED": return `${card[0].toUpperCase()}${card.slice(1)} was glued into main as ${shortSha(e.commit)}`;
     case "OK": return `You approved ${card}`;
@@ -139,13 +150,14 @@ export function sentence(e) {
   }
 }
 export const EVENT_KIND = {
+  EXAM: "lead", MAIN_RED: "glue", EXAM_RED: "glue",
   TAKE: "work", DONE: "work", RETURNED: "glue", GOLD_WAIT: "glue", FOLDER_WAIT: "glue", LANDED: "glue", STICK_TAKEN_FROM_SILENT_HOLDER: "glue",
   OK: "teacher", GIVE: "teacher", DESK: "teacher", START: "teacher", CONNECT: "work", MAIL: "mail", REFUSED: "work", REFUSED_TESTS: "work", TO_LEAD: "glue", FINISH: "teacher",
   LEAD_START: "lead", PLAN: "lead", A2A_START: "lead", A2A_STOP: "lead", A2A_KEY: "lead", A2A_KEY_REMOVED: "lead", A2A_PEER: "lead", A2A_PEER_REMOVED: "lead",
   A2A_IN: "lead", A2A_REPLY: "lead", A2A_OUT: "lead", A2A_CANCEL: "lead", A2A_DONE: "lead",
   NEWS_STUCK: "lead", NEWS_HELD: "lead", NEWS_TESTS: "lead", NEWS_REFUSED: "lead", NEWS_IDLE: "lead", NEWS_STAGE: "lead", NEWS_ALL_DONE: "lead", NEWS_REQUEST: "lead", NEWS_CANCELED: "lead",
 };
-export const eventTone = (e) => ({ REFUSED_TESTS: "red", TO_LEAD: "red", NEWS_HELD: "gold", NEWS_TESTS: "red", RETURNED: "red", GOLD_WAIT: "gold", FOLDER_WAIT: "gold", LANDED: "glue", REFUSED: "red", NEWS_STUCK: "red", NEWS_REFUSED: "red", NEWS_IDLE: "gold", NEWS_REQUEST: "gold", NEWS_STAGE: "glue", NEWS_ALL_DONE: "glue" }[e.event] || "ink");
+export const eventTone = (e) => ({ MAIN_RED: "red", EXAM_RED: "red", REFUSED_TESTS: "red", TO_LEAD: "red", NEWS_HELD: "gold", NEWS_TESTS: "red", RETURNED: "red", GOLD_WAIT: "gold", FOLDER_WAIT: "gold", LANDED: "glue", REFUSED: "red", NEWS_STUCK: "red", NEWS_REFUSED: "red", NEWS_IDLE: "gold", NEWS_REQUEST: "gold", NEWS_STAGE: "glue", NEWS_ALL_DONE: "glue" }[e.event] || "ink");
 
 // phases of each card through time, from the log (for the timeline on the Stats page)
 export const PHASES = [
@@ -177,6 +189,7 @@ export function cardPhases(S) {
       else if (e.event === "DONE") start("tray", e.ts);
       else if (e.event === "GOLD_WAIT") start("you", e.ts, "approval");
       else if (e.event === "FOLDER_WAIT") start("you", e.ts, "folder");
+      else if (e.event === "MAIN_RED") start("you", e.ts, "main fails its tests");
       else if (e.event === "OK") start("tray", e.ts);
       else if (e.event === "RETURNED") { returns++; start("back", e.ts, e.reason); }
       else if (e.event === "GIVE") start("back", e.ts, `given to ${e.to}`);
@@ -196,6 +209,8 @@ export function reasonSummary(reason) {
   if (!lines.length) return "";
   const head = lines[0].replace(/:$/, "");
   if (/^The teacher said no/.test(head)) return lines.slice(1).join(" ") || head;
+  const saw = lines.indexOf("What happened:"); // an exam: what it saw says more than the rest
+  if (saw > 0 && lines[saw + 1]) return `${/^Your card breaks/.test(head) ? `It breaks the exam of card ${/exam of card (\S+)/.exec(head)?.[1] || "?"}` : "Its exam fails"}: ${lines.slice(saw + 1).find((l) => /^\w*Error\b.*:|^not seen/.test(l)) || lines.slice(saw + 1).find((l) => /exist|did not|blocked|status of/.test(l)) || lines[saw + 1]}`;
   const bad = lines.slice(1).find((l) => /fail|error|expected|assert|✕|✗|not ok|cannot|exception/i.test(l));
   return bad ? `${head}: ${bad}` : lines.length > 1 ? `${head}: ${lines[1]}` : head;
 }

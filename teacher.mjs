@@ -15,7 +15,7 @@ import crypto from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-const APP_VERSION = "1.8.2";
+const APP_VERSION = "1.9.0";
 const TOOL_NAME = { "claude-code": "Claude Code", cursor: "Cursor", antigravity: "Antigravity", other: "another tool" };
 const PKG = path.dirname(fileURLToPath(import.meta.url));
 const UI_DIR = path.join(PKG, "teacher");
@@ -23,7 +23,7 @@ const CONF_DIR = path.join(os.homedir(), ".trs-classroom");
 const CONF_FILE = path.join(CONF_DIR, "teachers-desk.json");
 const TOKEN = crypto.randomBytes(18).toString("hex");
 const WIN = process.platform === "win32";
-const TEMPLATE_FILES = ["class.mjs", "skills/classroom/SKILL.md", ".agents/rules/classroom.md", ".cursor/rules/classroom.mdc", "PROTOCOL.md"];
+const TEMPLATE_FILES = ["class.mjs", "skills/classroom/SKILL.md", "skills/classroom/LEAD.md", ".agents/rules/classroom.md", ".cursor/rules/classroom.mdc", "PROTOCOL.md"];
 const IGNORE_DIRS = new Set([".git", "node_modules", "dist", "build", "out", "coverage", ".next", ".nuxt", ".venv", "venv", "__pycache__", "target", ".idea", ".vscode", ".cache", "vendor"]);
 
 // ------------------------------------------------------------------ args
@@ -50,12 +50,12 @@ function tailText(file, bytes) { // the end of a file that may be large
     return size > bytes ? text.slice(text.indexOf("\n") + 1) : text;
   } catch { return ""; } finally { if (fd !== undefined) try { fs.closeSync(fd); } catch {} }
 }
-function writeAtomic(file, text) {
+function writeAtomic(file, text, mine = null) { // mine: throws when the lock this write relies on was lost
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const t = `${file}.${process.pid}.${crypto.randomBytes(3).toString("hex")}.tmp`;
   fs.writeFileSync(t, text);
   for (let i = 0; ; i++) { // Windows: the target may be held for a moment; retry, never a half-written copy
-    try { fs.renameSync(t, file); return; }
+    try { mine?.(); fs.renameSync(t, file); return; }
     catch (e) { if (!["EBUSY", "EPERM", "EACCES", "EAGAIN"].includes(e.code) || i >= 12) { try { fs.rmSync(t, { force: true }); } catch {} throw e; } Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15 * (i + 1)); }
   }
 }
@@ -255,6 +255,11 @@ function effectiveAfter(cards) {
   };
 }
 const WORN = ["doing", "returned", "tray", "gold-wait", "folder-wait"];
+// an exam (.exams/<card>.mjs) judges a card; it was written before the work (the same rules as class.mjs)
+const examText = (root, id) => { const t = readText(path.join(root, ".exams", `${id}.mjs`)); return t === null ? null : t.replace(/\r\n/g, "\n"); };
+const examSays = (t) => (/^\s*\/\/\s*(?!open:)(.+)/.exec(t.split("\n")[0]) || [])[1]?.trim() || "(the exam does not say)";
+const cardKey = (c, exam) => JSON.stringify([c.do || "", c.role, c.agent || null, !!c.edit_tests, ...(exam === null ? [] : [crypto.createHash("sha1").update(exam).digest("hex")])]);
+const shotFile = (dir, id) => path.join(dir, "shots", `${id}.png`);
 
 async function buildSnapshot() {
   if (!P) return { ok: false, project: null, recent: conf.recent.filter((p) => fs.existsSync(p)), app: APP_VERSION, win: WIN };
@@ -288,11 +293,13 @@ async function buildSnapshot() {
     const id = String(c.id), s = state.cards[id];
     const after = eff(c), ownAfter = Array.isArray(c.after) ? c.after.map(String) : [];
     const waitingFor = after.filter((a) => state.cards[a]?.status !== "landed");
-    const parkedOver = s?.status === "lead-wait" && JSON.stringify([c.do || "", c.role, c.agent || null, !!c.edit_tests]) !== s.snap; // the lead changed it: it starts again
+    const exam = /^[A-Za-z0-9._-]+$/.test(id) ? examText(root, id) : null;
+    const parkedOver = s?.status === "lead-wait" && cardKey(c, exam) !== s.snap; // the lead changed it (or its exam): it starts again
     const status = c.cancelled ? "cancelled" : s && !parkedOver ? s.status : waitingFor.length ? "sleeping" : "ready";
     const badgeWorn = status === "ready" && wearer[c.role] ? wearer[c.role] : null;
+    const noExam = board?.exams === true && exam === null && !c.gold && ["ready", "sleeping"].includes(status); // no judge yet: nobody can take it
     return { index, id, role: c.role, do: c.do || "", try: typeof c.try === "string" ? c.try : "", gold: !!c.gold, cancelled: !!c.cancelled, stage: isStage(c.stage) ? c.stage : null, agent: typeof c.agent === "string" ? c.agent : null, task: c.task === undefined ? null : [].concat(c.task).map(String), after, ownAfter, waitingFor, status, badgeWorn,
-      holder: parkedOver ? null : s?.holder || null, reason: parkedOver ? null : s?.reason || null, fails: s?.fails || 0, editTests: !!c.edit_tests, wait: s?.wait || null, note: s?.note || null, sha: s?.sha || null, landed: s?.landed || null,
+      holder: parkedOver ? null : s?.holder || null, reason: parkedOver ? null : s?.reason || null, fails: s?.fails || 0, editTests: !!c.edit_tests, wait: s?.wait || null, red: !!s?.red, look: s?.look || null, exam: exam === null ? null : examSays(exam), noExam, shot: exam === null ? null : mtime(shotFile(dir, id)).replace(/^-$/, "") || null, note: s?.note || null, sha: s?.sha || null, landed: s?.landed || null,
       taken: s?.taken || null, handedIn: s?.handedIn || null, landedAt: s?.landedAt || null, approved: !!s?.approved, rev: s?.rev || 0,
       returns: log.filter((e) => e.card === id && e.event === "RETURNED").length, trayPos: state.tray.indexOf(id) };
   });
@@ -448,23 +455,33 @@ const needProtocol = (min = "1.4.0") => {
 };
 function httpError(status, message, data) { return Object.assign(new Error(message), { status, data }); }
 
-async function withBoardLock(fn) { // the same lock as class.mjs (plan apply, plan add…): one writer of board.json at a time
-  const lock = path.join(P.dir, "board.lock"), until = Date.now() + 20000;
+const LOCK_MS = Number(process.env.CLASS_LOCK_STALE_SEC || 30) * 1000;
+async function withBoardLock(fn) { // the same lock as class.mjs (plan apply, plan add…): one writer of board.json at a time; a file with its owner's token inside
+  const lock = path.join(P.dir, "board.lock"), token = `${process.pid}-${crypto.randomBytes(6).toString("hex")}`;
+  const mine = () => { // Windows: a file may be held for a moment, so a failed read is tried again
+    for (let i = 0; ; i++) try { return fs.readFileSync(lock, "utf8") === token; }
+    catch (e) { if (!["EBUSY", "EPERM", "EACCES", "EAGAIN"].includes(e.code) || i >= 8) return false; Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10 * (i + 1)); }
+  };
+  let until = Date.now() + 20000;
   fs.mkdirSync(P.dir, { recursive: true });
   for (;;) {
-    try { fs.mkdirSync(lock); break; } catch {}
-    try { if (Date.now() - fs.statSync(lock).mtimeMs > 30000) { const brk = `${lock}.break`; try { fs.mkdirSync(brk); try { if (Date.now() - fs.statSync(lock).mtimeMs > 30000) fs.rmSync(lock, { recursive: true, force: true }); } finally { fs.rmSync(brk, { recursive: true, force: true }); } } catch {} continue; } } catch {}
+    let got = false; try { fs.writeFileSync(lock, token, { flag: "wx" }); got = true; } catch {}
+    if (got) {
+      try { return await fn(() => { if (!mine()) throw Object.assign(new Error("lock lost"), { lockLost: true }); }); }
+      catch (e) { if (!e.lockLost) throw e; until = Date.now() + 20000; continue; } // the computer slept and someone took over: nothing was written, start again
+      finally { if (mine()) try { fs.rmSync(lock, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }); } catch {} }
+    }
+    try { if (Date.now() - fs.statSync(lock).mtimeMs > LOCK_MS) { const brk = `${lock}.break`; try { fs.mkdirSync(brk); try { if (Date.now() - fs.statSync(lock).mtimeMs > LOCK_MS) fs.rmSync(lock, { recursive: true, force: true }); } finally { fs.rmSync(brk, { recursive: true, force: true }); } } catch {} continue; } } catch {}
     if (Date.now() > until) throw httpError(409, "The board is busy (the lead or a command is changing it). Try again in a moment.");
     await sleep(20 + Math.random() * 60);
   }
-  try { return await fn(); } finally { fs.rmSync(lock, { recursive: true, force: true }); }
 }
 async function saveBoard(board, { commit = true, message } = {}) {
   needProject();
   const text = JSON.stringify(board, null, 2) + "\n";
   const v = await validateText(text);
   if (!v.ok) return { ok: false, ...v };
-  await withBoardLock(async () => writeAtomic(path.join(P.root, "board.json"), text));
+  await withBoardLock(async (mine) => writeAtomic(path.join(P.root, "board.json"), text, mine));
   let committed = false, commitError = null;
   if (commit) {
     const st = await git(P.root, ["status", "--porcelain", "--", "board.json"]);
@@ -560,7 +577,7 @@ async function verifyAgent(name) {
   }
   const hs = await mcpHandshake(process.execPath, [path.join(P.root, "class.mjs"), "mcp", "--desk", desk]);
   add("The MCP server starts and answers", hs.initOk, hs.initOk ? `${hs.server?.title || "classroom"} v${hs.server?.version || "?"}` : (hs.timedOut ? "no answer within 20 seconds" : hs.stderr.trim().slice(0, 300) || "it did not start"));
-  add("The six classroom tools are offered", hs.tools.length === 6, hs.tools.join(", ") || "none");
+  add("The classroom tools are offered", hs.tools.length >= 6, hs.tools.join(", ") || "none");
   add("The server recognises the agent", !!hs.whoami, (hs.whoami || hs.whoamiError || "").split("\n")[0].slice(0, 240));
   return { name, ok: items.every((i) => i.ok), items, at: now() };
 }
@@ -638,6 +655,12 @@ async function inspectFolder(p) {
   else if (has("yarn.lock")) { d.setup = "yarn install --frozen-lockfile"; d.setup_when = ["yarn.lock"]; }
   else if (pkg) { d.setup = "npm install --no-package-lock"; d.setup_when = ["package.json"]; } // no lockfile yet: desks must stay clean
   else if (has("requirements.txt")) { d.setup = "pip install -r requirements.txt"; d.setup_when = ["requirements.txt"]; }
+  const dev = String(pkg?.scripts?.dev || ""), start = String(pkg?.scripts?.start || ""); // how a page exam can open the running app; a plain folder of pages needs nothing
+  if (/\bvite\b/.test(dev)) d.start = "npx vite --port {port} --strictPort";
+  else if (/\bnext\b/.test(dev)) d.start = "npx next dev -p {port}";
+  else if (/\bastro\b/.test(dev)) d.start = "npx astro dev --port {port}";
+  else if (start && !/react-scripts/.test(start)) d.start = "npm start";
+  else if (!pkg && has("index.php")) d.start = "php -S 127.0.0.1:{port}";
   out.detected = d;
   const sharedCandidates = ["docs", "doc", "contracts"];
   const badgeDirs = out.topDirs.filter((x) => !sharedCandidates.includes(x));
@@ -647,7 +670,7 @@ async function inspectFolder(p) {
   const shared = ["docs/contracts/**"];
   for (const f of ["package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "requirements.txt"]) if (has(f)) shared.push(f);
   const existing = out.hasBoard ? readJSON(path.join(root, "board.json")) : null;
-  out.suggested = existing || { main: out.branch || "main", test: d.test || "", ...(d.setup ? { setup: d.setup, setup_when: d.setup_when } : {}), roles, shared, agents: {}, cards: [] };
+  out.suggested = existing || { main: out.branch || "main", test: d.test || "", ...(d.setup ? { setup: d.setup, setup_when: d.setup_when } : {}), ...(d.start ? { start: d.start } : {}), roles, shared, agents: {}, cards: [] };
   out.files = out.hasCommits ? (await git(root, ["ls-files", "-z"])).stdout.split("\0").filter(Boolean).slice(0, 50000) : walkFiles(root, 20000);
   return out;
 }
@@ -729,6 +752,7 @@ async function applyWizard({ path: target, board, createDesks = true, desks = 0 
   if (branch && branch !== (board.main || "main")) step(`Your folder is on branch ${branch}, but the board says ${board.main || "main"}. The glue only updates ${board.main || "main"}.`, false);
   const opened = await openProject(root);
   if (!opened.ok) throw httpError(500, `The project could not be opened: ${opened.reason}`);
+  if (board.exams) { const r = await runClass(["exam", "--check"], { timeout: 90000 }); step((r.stdout || r.stderr).trim().replace(/^class: /, "").split("\n")[0], r.code === 0); }
   let job = null;
   const names = Object.keys(board.agents || {}), count = Number(desks) || 0;
   if (createDesks && count >= 1 && count <= 50) { job = startJob(`Make ${count} desks`, ["desk", String(count)], { glueLog: false }); step(`Making ${count} desks: desk-1${count > 1 ? ` … desk-${count}` : ""}…`); }
@@ -785,6 +809,18 @@ const routes = {
     return { files: files.slice(0, 50000), truncated: files.length > 50000, win: WIN };
   },
   "GET /api/diff": async (_, url) => cardDiff(url.searchParams.get("card")),
+  "GET /api/exam": async (_, url) => { // the exam's text, and the page as it was at the end of it
+    needProject();
+    const id = String(url.searchParams.get("card") || "");
+    if (!/^[A-Za-z0-9._-]+$/.test(id)) throw httpError(400, "Which card?");
+    let shot = null; try { shot = `data:image/png;base64,${fs.readFileSync(shotFile(P.dir, id)).toString("base64")}`; } catch {}
+    return { text: examText(P.root, id), shot };
+  },
+  "POST /api/exam/check": async () => { // can this computer open a page and press a button in it?
+    needProject(); needProtocol("1.9.0");
+    const r = await runClass(["exam", "--check"], { timeout: 90000 });
+    return { ok: r.code === 0, output: (r.stdout || r.stderr).trim().replace(/^class: /, "") };
+  },
   "POST /api/ok": async (b) => { needProject(); return { job: startJob(`Approve card ${b.card}`, ["ok", String(b.card)]) }; },
   "POST /api/no": async (b) => {
     needProject();

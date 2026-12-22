@@ -81,7 +81,7 @@ function tabOf(at = "") {
   if (/^cards/.test(at)) return "cards";
   if (/^(roles|shared)/.test(at)) return "badges";
   if (/^agents/.test(at)) return "agents";
-  if (/^(main|test|setup)/.test(at)) return "settings";
+  if (/^(main|test|setup|start|exams|goal|timeout)/.test(at)) return "settings";
   return "json";
 }
 function renderProblems(app) {
@@ -204,6 +204,15 @@ function settingsPanel(app) {
       h("input", { class: "input small mono", type: "number", min: "1", step: "1", value: d.timeout ?? "", placeholder: "30", "data-at": "timeout", "data-key": "set-timeout", style: { width: "6em" },
         onchange: (e) => { const v = e.target.value.trim(); if (v === "") delete d.timeout; else d.timeout = Number(v); changed(app); } }),
       h("span", { class: "hint" }, "A run that takes longer is stopped (with what it started), so one hanging test cannot stop the whole class.")),
+    h("div", { class: "field", "data-at": "exams" },
+      h("label", { class: "toggle" }, h("input", { type: "checkbox", checked: d.exams === true, "data-key": "set-exams", onchange: (e) => { if (e.target.checked) d.exams = true; else delete d.exams; changed(app); } }), "Every card needs a judge before anyone can take it"),
+      h("span", { class: "hint" }, `The judge is an exam (.exams/<card>.mjs) that ${d.lead ? `${d.lead}, the lead,` : "you"} write${d.lead ? "s" : ""} before the work: without the card it fails, with the card it passes. Or it is you: a gold card.`),
+      h("div", { class: "row-actions" }, h("button", { type: "button", class: "btn ghost small", onclick: async (e) => {
+        const btn = e.currentTarget; btn.disabled = true;
+        const r = await POST("/api/exam/check").catch((err) => ({ ok: false, output: err.message }));
+        btn.disabled = false; toast(r.output, { kind: r.ok ? "ok" : "error", timeout: 12000 });
+      } }, icon("eye", { size: 14 }), "Can this computer judge pages?"))),
+    text("start", "How to start the app", "Only for exams that open the running app (// open: /). Write {port} where the port goes. A plain folder of pages needs nothing: it is served as it is.", { mono: true, placeholder: "npx vite --port {port} --strictPort" }),
     h("div", { class: "field", "data-at": "tests" },
       h("span", { class: "field-label" }, "Which files are tests (protected once they are on main)"),
       stringList(app, d.tests || [], (v) => { if (v.length) d.tests = v; else delete d.tests; }, { placeholder: "tests/**", addLabel: "Add a pattern", at: "tests" }),
@@ -347,7 +356,7 @@ function cardRow(app, c, i, redraw) {
 }
 function statusChip(live) {
   if (!live) return h("span", { class: "status-chip new" }, "Not saved yet");
-  return h("span", { class: ["status-chip", `st-${live.status}`] }, STATUS_WORDS[live.status] || live.status, live.holder && live.status !== "landed" ? ` (${live.holder})` : "");
+  return h("span", { class: ["status-chip", `st-${live.status}`] }, live.noExam ? "Waits for its exam" : STATUS_WORDS[live.status] || live.status, live.holder && live.status !== "landed" ? ` (${live.holder})` : "");
 }
 function refreshStatuses(app) {
   V.panel.querySelectorAll("[data-status-for]").forEach((el) => replace(el, statusChip(cardById(app.S, el.dataset.statusFor))));

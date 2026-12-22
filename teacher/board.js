@@ -69,6 +69,7 @@ function needActions(app, it) {
       return [cmd ? b("Copy the command", () => copy(cmd)) : null, b("Done, mark as read", busy(() => app.run(POST("/api/mail/read", { file: it.file }), { quiet: true })))];
     }
     case "mail": return h("a", { class: "btn ghost small", href: "#/activity/mail" }, "Read your mail");
+    case "exam": return app.S.lead ? h("a", { class: "btn ghost small", href: "#/desks" }, "Go to the desks") : b("Open the card", () => app.openCard(it.card));
     case "sleepy": return b("Give the card", () => app.openCard(it.card));
     case "stale": return b("Glue now", busy(() => app.run(POST("/api/glue"))), "primary");
     default: return null;

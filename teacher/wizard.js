@@ -7,7 +7,7 @@ const STEPS = ["Folder", "Commands", "Badges", "Desks", "Review"];
 let V = null, W = null;
 
 export function mount(root, app) {
-  W = app.ui.setup ||= { step: 0, path: app.ui.setupStart || "", inspect: null, board: null, agents: [], desks: 3, result: null, busy: false };
+  W = app.ui.setup ||= { step: 0, path: app.ui.setupStart || "", inspect: null, board: null, agents: [], desks: 3, exams: true, result: null, busy: false };
   if (app.ui.setupStart) { W.path = app.ui.setupStart; delete app.ui.setupStart; }
   V = { root };
   V.steps = h("ol", { class: "wiz-steps", "aria-label": "Steps" });
@@ -92,6 +92,7 @@ function commandsStep(app) {
     field("test", "Test command", "Runs on every card merged with the latest main, before it is glued. Without it, the glue only checks for conflicts.", "npm test"),
     field("setup", "Setup command (optional)", "Installs what the tests need, in each desk.", "npm ci"),
     h("label", { class: "field" }, h("span", { class: "field-label" }, "Run setup again when these files change (comma separated)"), when),
+    field("start", "How to start the app (optional)", "For exams that open the running app the way a person does. Write {port} where the port goes. A plain folder of pages needs nothing: it is served as it is.", "npx vite --port {port} --strictPort"),
     nav(app, { onNext: () => { b.main ||= "main"; go(app, 2); } }));
 }
 
@@ -151,7 +152,8 @@ function agentsStep(app) {
       h("label", { class: "check" }, h("input", { type: "checkbox", checked: !!W.lead, onchange: (e) => { W.lead = e.target.checked ? "desk-1" : ""; drawLead(); } }), " desk-1 is the lead: it plans the cards and watches the others"),
       h("p", { class: "hint" }, W.lead ? `The agent you open at desk-1 plans the cards from the goal below and keeps the class moving; it takes no cards itself, so ${W.desks > 1 ? `desk-2${W.desks > 2 ? ` … desk-${W.desks}` : ""} do the cards` : "add at least one more desk for the cards"}. You still approve gold cards.` : "Without a lead, you write the cards yourself in the editor."),
       W.lead ? h("label", { class: "field" }, h("span", { class: "field-label" }, "Goal"),
-        h("textarea", { class: "input", rows: 3, placeholder: "What should this project become? For example: a small CLI that converts CSV to JSON, with tests.", oninput: (e) => { W.goal = e.target.value; } }, W.goal || "")) : null);
+        h("textarea", { class: "input", rows: 3, placeholder: "What should this project become? For example: a small CLI that converts CSV to JSON, with tests.", oninput: (e) => { W.goal = e.target.value; } }, W.goal || "")) : null,
+      W.lead ? h("label", { class: "check" }, h("input", { type: "checkbox", checked: examsOn(), onchange: (e) => { W.exams = e.target.checked; if (W.inspect?.hasBoard) W.examsSaid = true; } }), " Every card needs a judge: the lead writes an exam before the work (without the card it fails, with it, it passes), or you judge it yourself (a gold card)") : null);
   };
   drawLead();
   return h("div", { class: "wiz-step" },
@@ -164,10 +166,12 @@ function agentsStep(app) {
 }
 
 // ------------------------------------------------------------------ 5. review
+const examsOn = () => (W.inspect?.hasBoard && !W.examsSaid ? W.board?.exams === true : W.exams); // a classroom that exists keeps its rule
 function finalBoard() {
   const b = clone(W.board); // numbered desks need no list of agents: any tool may sit at any desk
   if (W.lead) { b.lead = W.lead; if (b.agents && Object.keys(b.agents).length) b.agents[W.lead] ||= {}; for (const c of b.cards || []) if (c.agent === W.lead) delete c.agent; } else delete b.lead;
   if (W.lead && W.goal?.trim()) b.goal = W.goal.trim();
+  if (W.lead) { if (examsOn()) b.exams = true; else delete b.exams; }
   b.cards ||= [];
   return b;
 }

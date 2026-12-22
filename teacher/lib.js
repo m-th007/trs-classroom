@@ -137,7 +137,7 @@ export const shortSha = (sha) => (sha ? String(sha).slice(0, 7) : "");
 export const badgeOf = (name) => String(name || "").replace(/-\d+$/, "");
 
 // ------------------------------------------------------------------ path patterns (the same rules as class.mjs)
-export const PROTECTED = ["board.json", "class.mjs", "teacher.mjs", "teacher/**", "AGENTS.md", "CLAUDE.md", "PROTOCOL.md", "START.md", "skills/classroom/**", ".gitignore", ".classname", ".mcp.json", ".claude/**", ".agents/**", ".cursor/**"];
+export const PROTECTED = ["board.json", "class.mjs", "teacher.mjs", "teacher/**", "AGENTS.md", "CLAUDE.md", "PROTOCOL.md", "START.md", "skills/classroom/**", ".exams/**", ".gitignore", ".classname", ".mcp.json", ".claude/**", ".agents/**", ".cursor/**"];
 const reCache = new Map();
 export function globRe(g, win = false) {
   const key = (win ? "i:" : "s:") + g;

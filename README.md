@@ -8,6 +8,7 @@ Claude Code, Cursor and Antigravity (or any agent that can run a command or use 
 - **Zero dependencies:** Node ≥ 18 and Git ≥ 2.20. One file, `class.mjs`, plus an optional local web app, `teacher.mjs`.
 - **Zero tokens while waiting:** an agent with nothing to do waits inside one command.
 - **Deterministic rules, not a prompt:** badges (file permissions per card), stages, one wearer per badge, glue with tests, gold cards for the human.
+- **Nobody judges their own work:** each card's exam is written before the work, by the lead or by you. Without the card it fails; with it, it passes. A web page is opened in a real browser, the way a person opens it.
 
 ## Quick start
 
@@ -28,7 +29,31 @@ node class.mjs start
 
 - **The rules, explained for a ten-year-old (in Arabic):** [`PROTOCOL.md`](PROTOCOL.md)
 - **Step by step for the human (Arabic):** [`START.md`](START.md)
-- **For the agents:** [`skills/classroom/SKILL.md`](skills/classroom/SKILL.md)
+- **For the agents:** [`skills/classroom/SKILL.md`](skills/classroom/SKILL.md), and [`LEAD.md`](skills/classroom/LEAD.md) for the lead
+
+## What's new in 1.9 — exams
+
+In 1.8 a class built a Snake game: 57 tests passed, the agent wrote "I played it", and a double-click showed a dead page. Now a machine tries the result first.
+
+- **An exam per card**, `.exams/<card>.mjs`, written before the work by someone who does not do it. The rule: *without the card it fails, with the card it passes.* The glue checks both sides on the merged result, and runs the exams of all glued cards again, so a later card cannot quietly break an earlier one.
+- **Page exams** open the page in the Edge or Chrome of your computer (hidden, nothing to install): `// open: web/index.html` is a double-click, `// open: /` is the running app. Its steps are what a person does: `click("Start")` presses only what can be seen and is not covered. An error of the page itself fails the exam. The approval screen shows the exam's sentence, its result, and a picture of the page.
+- **Every card needs a judge** (`"exams": true`, on for new classes with a lead): an exam, or you (a gold card). A card with neither is not ready. When the machine cannot decide, a person looks and nobody is blamed.
+- **`exam`:** an agent runs its card's exam before handing in; the lead checks the exams it wrote and puts them on main. An exam that passes before any work is refused.
+- **Fair blame:** when main itself was broken by hand, no card goes back for it. The cards wait, you hear about it once, and they are glued as soon as main works again.
+- **Locks with an owner:** a process that froze while it held a lock (a laptop that slept) finds out before it writes, instead of giving one card to two agents.
+- The lead may save the board or an exam while the glue is testing: the tests are not run again for that.
+- **Fewer tokens:** when many agents wait for one card, the ones that did not get it keep waiting in the same call instead of waking up for nothing; and the lead's guide is a file of its own, so the other agents read a quarter less.
+
+A board without `"exams"` works exactly as before.
+
+```js
+// Double-click web/index.html, press Start: the snake moves, and the wall ends the game.
+// open: web/index.html
+await click("Start");
+const before = $("#board").toDataURL();
+await see(() => $("#board").toDataURL() !== before, "the snake moving");
+await see("Game over", 10);
+```
 
 ## What's new in 1.8.1
 
@@ -48,6 +73,7 @@ node class.mjs start
 ```json
 {
   "test": "npm test",
+  "exams": true,
   "lead": "boss",
   "goal": "What the project should become",
   "roles": { "core": ["src/core/**"], "ui": ["src/ui/**"] },
@@ -56,7 +82,7 @@ node class.mjs start
 }
 ```
 
-With a `lead`, that agent plans the cards itself (`plan add / edit / cancel`) and watches the class. Without one, you write the cards.
+With a `lead`, that agent plans the cards itself (`plan add / edit / cancel`), writes their exams (`exam`) and watches the class. Without one, you write the cards. Add `"start": "npx vite --port {port} --strictPort"` when the app needs its own server for page exams; a plain folder of pages needs nothing.
 
 ## What's new in 1.7.2
 
@@ -93,5 +119,7 @@ node --test tests/*.test.mjs
 ```
 
 ## Limits (honest)
+
+An exam is as good as the sentence it checks: a weak exam lets weak work through, so read the sentences on the approval screen. Page exams need Edge or Chrome; without one, the card waits for you.
 
 The rules stop mistakes, not a determined agent: an agent runs as the same OS user and could reach your folder. Real isolation needs a separate user or a container. Everything is in Git history, so it can be seen and undone.

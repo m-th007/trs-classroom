@@ -294,6 +294,7 @@ body:has(.savebar.show) .toasts { bottom: 92px; }
 .d-task { font-size: 16px; line-height: 1.5; margin: 12px 0 16px; overflow-wrap: anywhere; }
 .d-actions { padding: 12px 14px; background: #fff; border: 1px solid var(--paper-line); border-radius: 8px; margin-bottom: 18px; }
 .d-actions > p { margin: 0 0 10px; }
+.d-actions > .note:first-child { margin-top: 0; }
 .d-actions .row-actions + .row-actions { margin-top: 10px; }
 .send-back { margin-top: 12px; display: grid; gap: 8px; }
 .send-back[hidden] { display: none; }
@@ -301,6 +302,29 @@ body:has(.savebar.show) .toasts { bottom: 92px; }
 .red-note p { margin: 4px 0 0; white-space: pre-wrap; font-style: italic; color: #6E1B16; }
 .red-output { margin: 8px 0 0; padding: 8px 10px; max-height: 240px; overflow: auto; background: rgba(255, 255, 255, .6); border-radius: 4px; font-family: var(--mono); font-size: 12px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; color: #4A1410; }
 .give { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
+.d-exam { margin: 0 0 18px; padding: 10px 14px 12px; border: 1px solid var(--paper-line); border-left: 3px solid var(--ink-3); border-radius: 0 8px 8px 0; background: #fff; }
+.d-actions .d-exam { margin: 0 0 12px; background: var(--paper); }
+.d-exam.tone-glue { border-left-color: var(--glue); }
+.d-exam.tone-gold { border-left-color: var(--gold); }
+.d-exam.tone-red { border-left-color: var(--red); }
+.d-exam h3 { font-family: var(--display); font-size: 18px; font-weight: 600; margin: 0 0 4px; }
+.exam-says { display: flex; gap: 8px; align-items: flex-start; margin: 0 0 4px; font-weight: 600; overflow-wrap: anywhere; }
+.exam-says > span { flex: 1; min-width: 0; }
+.exam-says .ic { margin-top: 3px; }
+.tone-glue .exam-says .ic { color: var(--glue); }
+.tone-gold .exam-says .ic { color: var(--gold); }
+.tone-red .exam-says .ic { color: var(--red); }
+.exam-pic { margin: 10px 0 0; }
+.exam-pic[hidden] { display: none; }
+.exam-pic .hint { margin-top: 4px; }
+.exam-shot { display: block; width: 100%; padding: 0; border: 1px solid var(--wall-3); border-radius: 6px; overflow: hidden; background: #fff; cursor: zoom-in; }
+.exam-shot img { display: block; width: 100%; height: auto; }
+.dlg-body > img { display: block; width: 100%; height: auto; border: 1px solid var(--wall-3); border-radius: 6px; }
+.d-exam details { margin-top: 8px; }
+.d-exam summary { cursor: pointer; font-size: 13px; color: var(--ink-2); }
+.exam-code { margin: 8px 0 0; padding: 10px 12px; max-height: 280px; overflow: auto; background: var(--paper-2); border-radius: 6px; font-family: var(--mono); font-size: 12px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; text-align: left; }
+.check { display: flex; gap: 8px; align-items: flex-start; margin: 6px 0; cursor: pointer; }
+.check input { flex: none; width: 16px; height: 16px; margin: 3px 0 0; accent-color: var(--ink); }
 .d-facts dl { display: grid; grid-template-columns: max-content 1fr; gap: 6px 18px; margin: 0 0 20px; font-size: 14px; }
 .d-facts dt { color: var(--ink-2); }
 .d-facts dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
